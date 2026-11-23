@@ -2,6 +2,8 @@
 
 ## NestJS
 
+For task-matched workflows, use the installed NestJS skills under `.agents/skills/`: `nestjs` for general development, `nestjs-feature` for endpoints, `nestjs-testing` for tests, `nestjs-data` for persistence, `nestjs-auth` for auth, and `nestjs-production` for operations. These official skills target NestJS 12, ESM, and the current Nest APIs.
+
 This app's version of NestJS is likely newer than what you know. https://docs.nestjs.com/llms.txt indexes its documentation, with a markdown page per chapter.
 
 Nest has first-party packages for these, so check them before adding another library or writing your own:
