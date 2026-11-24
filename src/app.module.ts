@@ -1,10 +1,13 @@
 import { Module } from '@nestjs/common';
-import { AppController } from './app.controller.js';
-import { AppService } from './app.service.js';
+import { ChatsModule } from './chats/chats.module.js';
+import { AuthModule } from './auth/auth.module.js';
+import { ModelsModule } from './models/models.module.js';
+import { DatabaseModule } from './database/database.module.js';
+import { AppConfigModule } from './config/config.module.js';
+import { ArtifactsModule } from './artifacts/artifacts.module.js';
+import { FilesModule } from './files/files.module.js';
 
 @Module({
-  imports: [],
-  controllers: [AppController],
-  providers: [AppService],
+  imports: [AppConfigModule, DatabaseModule, AuthModule, ModelsModule, ChatsModule, ArtifactsModule, FilesModule],
 })
 export class AppModule {}
