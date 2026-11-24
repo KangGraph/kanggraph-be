@@ -9,10 +9,6 @@ primary_region = "iad"
   NODE_ENV = "production"
   CORS_ORIGIN = "https://kanggraph-fe.fly.dev"
 
-[[mounts]]
-  source = "data"
-  destination = "/app/uploads"
-
 [http_service]
   internal_port = 3001
   force_https = true
