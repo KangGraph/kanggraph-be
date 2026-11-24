@@ -8,7 +8,7 @@ async function bootstrap() {
   app.use(cookieParser());
   app.useGlobalPipes(new StandardSchemaValidationPipe());
   app.setGlobalPrefix('api/v1');
-  app.enableCors({ origin: 'http://localhost:3000', credentials: true });
+  app.enableCors({ origin: process.env.CORS_ORIGIN ?? 'http://localhost:3000', credentials: true });
   await app.listen(process.env.PORT ?? 3001);
 }
 await bootstrap();
