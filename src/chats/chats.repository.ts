@@ -15,4 +15,5 @@ export class ChatsRepository {
   async findShared(token:string){const {rows}=await this.db.query("SELECT id,title,model_id AS \"modelId\" FROM chats WHERE share_token=$1 AND visibility='public'",[token]);return rows[0];}
   async saveMessage(chatId:string,role:string,parts:unknown){await this.db.query('INSERT INTO messages(chat_id,role,parts) VALUES($1,$2,$3)',[chatId,role,JSON.stringify(parts)]);}
   async setModel(owner:string,id:string,modelId:string){await this.db.query('UPDATE chats SET model_id=$1 WHERE id=$2 AND user_id=$3',[modelId,id,owner]);}
+  async setGeneratedTitle(owner:string,id:string,title:string){await this.db.query("UPDATE chats SET title=$3 WHERE id=$1 AND user_id=$2 AND title='New chat'",[id,owner,title]);}
 }

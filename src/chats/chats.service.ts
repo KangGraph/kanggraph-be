@@ -1,6 +1,6 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
-import { streamText, convertToModelMessages, type UIMessage } from 'ai';
+import { streamText, generateText, convertToModelMessages, type UIMessage } from 'ai';
 import { ChatsRepository } from './chats.repository.js';
 import { ModelsService } from '../models/models.service.js';
 import { FilesService } from '../files/files.service.js';
@@ -21,7 +21,13 @@ export class ChatsService {
   async stream(chatId:string,owner:string,messages:UIMessage[],modelId:string):Promise<Response>{
     if(!await this.repository.findOwned(owner,chatId))throw new NotFoundException('Chat not found');
     const catalog=await this.models.list();if(!catalog.models.some(m=>m.id===modelId))throw new BadRequestException('Unsupported model');
-    await this.repository.setModel(owner,chatId,modelId);const latest=messages.at(-1);if(latest)await this.repository.saveMessage(chatId,latest.role,latest.parts);
+    await this.repository.setModel(owner,chatId,modelId);const latest=messages.at(-1);
+    const existingMessages=await this.repository.messages(chatId);
+    if(existingMessages.length===0&&latest?.role==='user'){
+      const prompt=latest.parts.filter((part):part is typeof part & {text:string}=>part.type==='text'&&'text' in part&&typeof part.text==='string').map(part=>part.text).join(' ').trim();
+      if(prompt){let title=prompt.slice(0,80);try{const generated=await generateText({model:this.models.provider(modelId),prompt:`Create a concise title of at most 80 characters for this chat based on the user's prompt. Return only the title.\n\n${prompt.slice(0,4000)}`,maxOutputTokens:40,abortSignal:AbortSignal.timeout(5000)});const candidate=generated.text.trim().replace(/^['"`]+|['"`]+$/g,'').slice(0,80);if(candidate)title=candidate;}catch{/* Keep the prompt excerpt when generation is unavailable. */}await this.repository.setGeneratedTitle(owner,chatId,title);}
+    }
+    if(latest)await this.repository.saveMessage(chatId,latest.role,latest.parts);
     const hydrated = await Promise.all(messages.map(async message => ({...message, parts: await Promise.all(message.parts.map(async part => {
       if (part.type !== 'file' || !('url' in part) || typeof part.url !== 'string') return part;
       const pathname = new URL(part.url, 'http://localhost').pathname;
