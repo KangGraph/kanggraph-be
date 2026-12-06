@@ -1,15 +1,16 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
-import { streamText, generateText, convertToModelMessages, type UIMessage } from 'ai';
+import { createUIMessageStream, createUIMessageStreamResponse, streamText, generateText, convertToModelMessages, type UIMessage } from 'ai';
 import { ChatsRepository } from './chats.repository.js';
 import { ModelsService } from '../models/models.service.js';
 import { FilesService } from '../files/files.service.js';
 import { stepCountIs } from 'ai';
 import { weatherTool } from '../ai/weather.js';
+import { DocumentsService } from '../documents/documents.service.js';
 
 @Injectable()
 export class ChatsService {
-  constructor(private readonly repository:ChatsRepository, private readonly models:ModelsService, private readonly files:FilesService){}
+  constructor(private readonly repository:ChatsRepository, private readonly models:ModelsService, private readonly files:FilesService, private readonly documents:DocumentsService){}
   async createChat(owner:string){const catalog=await this.models.list();return {chat:await this.repository.create(owner,catalog.defaultModelId)};}
   listChats(owner:string){return this.repository.list(owner).then(chats=>({chats}));}
   async getChat(owner:string,id:string){const chat=await this.repository.findOwned(owner,id);if(!chat)throw new NotFoundException('Chat not found');return {chat,messages:await this.repository.messages(id)};}
@@ -18,9 +19,10 @@ export class ChatsService {
   async vote(owner:string,chatId:string,messageId:string,vote:'up'|'down'){if(!await this.repository.findOwned(owner,chatId))throw new NotFoundException('Chat not found');if(!await this.repository.upsertVote(owner,chatId,messageId,vote==='up'?1:-1))throw new NotFoundException('Message not found');}
   async share(owner:string,id:string){const token=randomBytes(18).toString('base64url');if(!await this.repository.createShare(owner,id,token))throw new NotFoundException('Chat not found');return token;}
   async shared(token:string){const chat=await this.repository.findShared(token);if(!chat)throw new NotFoundException('Chat not found');return {chat,messages:await this.repository.messages(chat.id)};}
-  async stream(chatId:string,owner:string,messages:UIMessage[],modelId:string):Promise<Response>{
+  async stream(chatId:string,owner:string,messages:UIMessage[],modelId:string,ragDocumentId?:string):Promise<Response>{
     if(!await this.repository.findOwned(owner,chatId))throw new NotFoundException('Chat not found');
     const catalog=await this.models.list();if(!catalog.models.some(m=>m.id===modelId))throw new BadRequestException('Unsupported model');
+    if(ragDocumentId)return this.streamWithDocument(chatId,owner,messages,modelId,ragDocumentId);
     await this.repository.setModel(owner,chatId,modelId);const latest=messages.at(-1);
     const existingMessages=await this.repository.messages(chatId);
     if(existingMessages.length===0&&latest?.role==='user'){
@@ -37,5 +39,31 @@ export class ChatsService {
     })) })));
     const result=streamText({model:this.models.provider(modelId),messages:await convertToModelMessages(hydrated),tools:{getWeather:weatherTool},stopWhen:stepCountIs(3)});
     return result.toUIMessageStreamResponse({originalMessages:messages,onFinish:({responseMessage})=>this.repository.saveMessage(chatId,'assistant',responseMessage.parts)});
+  }
+
+  private async streamWithDocument(chatId:string,owner:string,messages:UIMessage[],modelId:string,documentId:string):Promise<Response>{
+    const latest=messages.at(-1);
+    const question=latest?.parts.filter((part):part is typeof part & {text:string}=>part.type==='text'&&'text' in part&&typeof part.text==='string').map(part=>part.text).join(' ').trim();
+    if(!latest||latest.role!=='user'||!question)throw new BadRequestException('A document question must include text');
+    const result=await this.documents.ask(owner,documentId,question);
+    await this.repository.setModel(owner,chatId,modelId);
+    if((await this.repository.messages(chatId)).length===0)await this.repository.setGeneratedTitle(owner,chatId,question.slice(0,80));
+    await this.repository.saveMessage(chatId,latest.role,latest.parts);
+    const stream=createUIMessageStream<UIMessage>({
+      originalMessages:messages,
+      execute({writer}){
+        writer.write({type:'start'});
+        for(const citation of result.citations){
+          writer.write({type:'source-url',sourceId:`${documentId}:${citation.chunkId}`,url:`/api/v1/documents/${documentId}/citations/${encodeURIComponent(citation.chunkId)}/crop`,title:`Page ${citation.page}`});
+        }
+        writer.write({type:'text-start',id:'rag-answer'});
+        writer.write({type:'text-delta',id:'rag-answer',delta:result.answer});
+        writer.write({type:'text-end',id:'rag-answer'});
+        writer.write({type:'finish',finishReason:'stop'});
+      },
+      onError:()=> 'Could not answer this document question.',
+      onFinish:({responseMessage})=>this.repository.saveMessage(chatId,'assistant',responseMessage.parts),
+    });
+    return createUIMessageStreamResponse({stream});
   }
 }

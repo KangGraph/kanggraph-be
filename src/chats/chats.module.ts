@@ -6,6 +6,7 @@ import { ChatsRepository } from './chats.repository.js';
 import { ModelsModule } from '../models/models.module.js';
 import { AuthModule } from '../auth/auth.module.js';
 import { FilesModule } from '../files/files.module.js';
+import { DocumentsModule } from '../documents/documents.module.js';
 
-@Module({ imports: [DatabaseModule, ModelsModule, AuthModule, FilesModule], controllers: [ChatsController], providers: [ChatsService, ChatsRepository], exports: [ChatsService] })
+@Module({ imports: [DatabaseModule, ModelsModule, AuthModule, FilesModule, DocumentsModule], controllers: [ChatsController], providers: [ChatsService, ChatsRepository], exports: [ChatsService] })
 export class ChatsModule {}

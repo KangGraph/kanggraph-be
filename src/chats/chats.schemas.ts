@@ -12,4 +12,4 @@ const messagePartSchema = z.object({ type: z.string().min(1).max(64) }).passthro
   } catch { ctx.addIssue({ code: 'custom', message: 'File URL must reference a local upload' }); return; }
   if (!/^\/api\/v1\/files\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(pathname)) ctx.addIssue({ code: 'custom', message: 'File URL must reference a local upload' });
 });
-export const streamSchema = z.object({ messages: z.array(z.object({ id: z.string().min(1).max(128), role: z.enum(['user','assistant']), parts: z.array(messagePartSchema).max(100) }).passthrough()).min(1).max(100), modelId: z.string().min(1).max(128) }).refine(({ messages }) => messages.at(-1)?.role === 'user', 'Latest message must be from the user');
+export const streamSchema = z.object({ messages: z.array(z.object({ id: z.string().min(1).max(128), role: z.enum(['user','assistant']), parts: z.array(messagePartSchema).max(100) }).passthrough()).min(1).max(100), modelId: z.string().min(1).max(128), ragDocumentId: z.uuid().optional() }).refine(({ messages }) => messages.at(-1)?.role === 'user', 'Latest message must be from the user');
