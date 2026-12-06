@@ -14,7 +14,7 @@ pnpm exec drizzle-kit migrate
 pnpm start:dev
 ```
 
-Set `AI_API_KEY` to your Kiyara Router API key and `AUTH_SECRET` to a random secret of at least 32 bytes in `.env`. The backend uses Kiyara Router's OpenAI-compatible API at `https://kiyararouter.web.id/v1`, with `deepseek-ai/deepseek-v4.1-flash` as the default model; never expose the API key to the browser.
+Set `AI_API_KEY` to your Kiyara Router API key and `AUTH_SECRET` to a random secret of at least 32 bytes in `.env`. The backend uses Kiyara Router's OpenAI-compatible API at `https://kiyararouter.web.id/v1`, with `z-ai/glm-5.3-flash` (GLM 5.3 Flash) as the default model; never expose the API key to the browser.
 
 Schema changes are managed by Drizzle migrations in `drizzle/`; do not enable automatic schema synchronization in production. API listens on `PORT` (default 3001). Authenticated uploads are stored in the private Neon Object Storage bucket declared in `neon.ts`; the database stores each object's key. Required settings are `DATABASE_URL`, `PORT`, `AUTH_SECRET` (at least 32 characters), `AI_API_KEY`, and the four `AWS_*` variables. The Kiyara Router API key is only used by the backend. Neon Free includes 5 GB of Object Storage per project. To provision the bucket, link the Neon project and run `neon deploy --no-env-pull`; pull local storage credentials with `neon env pull --service object-storage --file .env`.
 

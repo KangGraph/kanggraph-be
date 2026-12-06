@@ -9,7 +9,7 @@ const modelCatalogSchema = z.object({
     .optional(),
 });
 const BASE_URL = 'https://kiyararouter.web.id/v1';
-const DEFAULT_MODEL_ID = 'deepseek-ai/deepseek-v4.1-flash';
+const DEFAULT_MODEL_ID = 'z-ai/glm-5.3-flash';
 
 @Injectable()
 export class ModelsService {

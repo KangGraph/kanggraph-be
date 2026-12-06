@@ -28,6 +28,7 @@ describe('ModelsService', () => {
       Response.json({
         data: [
           { id: 'deepseek-ai/deepseek-v4.1-flash', name: 'DeepSeek Flash' },
+          { id: 'z-ai/glm-5.3-flash', name: 'GLM 5.3 Flash' },
           { id: 'other/model' },
         ],
       }),
@@ -42,9 +43,14 @@ describe('ModelsService', () => {
           name: 'DeepSeek Flash',
           capabilities: ['text'],
         },
+        {
+          id: 'z-ai/glm-5.3-flash',
+          name: 'GLM 5.3 Flash',
+          capabilities: ['text'],
+        },
         { id: 'other/model', name: 'other/model', capabilities: ['text'] },
       ],
-      defaultModelId: 'deepseek-ai/deepseek-v4.1-flash',
+      defaultModelId: 'z-ai/glm-5.3-flash',
     });
     expect(fetchMock).toHaveBeenCalledWith(
       'https://kiyararouter.web.id/v1/models',
