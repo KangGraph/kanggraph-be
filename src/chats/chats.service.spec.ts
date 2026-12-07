@@ -5,7 +5,11 @@ import {
   streamText,
   type UIMessage,
 } from 'ai';
-import { NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import {
+  BadRequestException,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ChatsService } from './chats.service.js';
 
 vi.mock('ai', async (importOriginal) => {
@@ -115,11 +119,20 @@ describe('ChatsService', () => {
     expect(streamText).toHaveBeenCalledTimes(1);
   });
 
-  it('streams document answers and same-origin page citations through AI SDK SSE', async () => {
+  it('rejects a RAG stream without explicit consent', async () => {
+    const { documents, service } = setup();
+
+    await expect(
+      service.stream('c1', 'u1', [userMessage('Question')], 'm1', 'd1'),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(documents.ask).not.toHaveBeenCalled();
+  });
+
+  it('streams document answers and exact PDF page links through AI SDK SSE', async () => {
     const { documents, repository, service } = setup();
     documents.ask.mockResolvedValue({
       answer: 'The contract says 30 days.',
-      citations: [{ chunkId: 'chunk-1', page: 3 }],
+      citations: [{ page: 3 }],
     });
 
     const response = await service.stream(
@@ -128,6 +141,7 @@ describe('ChatsService', () => {
       [userMessage('What is the contract term?')],
       'm1',
       'd1',
+      true,
     );
     const contentType = response.headers.get('content-type');
     const stream = await response.text();
@@ -136,11 +150,12 @@ describe('ChatsService', () => {
       'u1',
       'd1',
       'What is the contract term?',
+      true,
     );
     expect(streamText).not.toHaveBeenCalled();
     expect(contentType).toContain('text/event-stream');
     expect(stream).toContain('source-url');
-    expect(stream).toContain('/api/v1/documents/d1/citations/chunk-1/crop');
+    expect(stream).toContain('/api/v1/files/d1#page=3');
     expect(stream).toContain('Page 3');
     expect(repository.saveMessage).toHaveBeenNthCalledWith(1, 'c1', 'user', [
       { type: 'text', text: 'What is the contract term?' },
@@ -172,6 +187,7 @@ describe('ChatsService', () => {
         [userMessage('Question')],
         'm1',
         'other-owner-doc',
+        true,
       ),
     ).rejects.toThrow('Document not found');
 
@@ -186,7 +202,7 @@ describe('ChatsService', () => {
     );
 
     await expect(
-      service.stream('c1', 'u1', [userMessage('Question')], 'm1', 'd1'),
+      service.stream('c1', 'u1', [userMessage('Question')], 'm1', 'd1', true),
     ).rejects.toBeInstanceOf(ServiceUnavailableException);
 
     expect(streamText).not.toHaveBeenCalled();

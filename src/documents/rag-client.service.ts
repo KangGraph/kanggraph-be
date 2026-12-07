@@ -3,36 +3,38 @@ import { ConfigService } from '@nestjs/config';
 import { request as httpRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { z } from 'zod';
+import { MAX_RAG_INDEX_BYTES } from '../files/files.service.js';
 
-const fingerprintSchema = z.object({
+const fingerprintSchema = z.strictObject({
   fingerprint: z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/),
 });
-const indexEventSchema = z.object({
-  status: z.enum(['indexing', 'ready', 'failed']),
-  stage: z.string().min(1).max(128),
-  page: z.number().int().positive().nullable(),
-  total_pages: z.number().int().positive().nullable(),
-  error: z.string().max(512).nullable(),
-});
-const answerSchema = z.object({
+const answerSchema = z.strictObject({
   answer: z.string().min(1).max(100_000),
-  citations: z.array(z.object({
-    chunk_id: z.string().min(1).max(256).regex(/^[A-Za-z0-9._:-]+$/),
-    page: z.number().int().positive(),
-  })).max(100),
+  citations: z
+    .array(z.strictObject({ page: z.number().int().positive() }))
+    .max(100)
+    .superRefine((citations, context) => {
+      if (new Set(citations.map(({ page }) => page)).size !== citations.length) {
+        context.addIssue({ code: 'custom', message: 'Duplicate citation pages' });
+      }
+    }),
+  index: z.string().optional(),
 });
-const maximumEventBytes = 64 * 1024;
-const maximumJsonBytes = 2 * 1024 * 1024;
-const maximumCropBytes = 10 * 1024 * 1024;
-const ragEndpoints = new Set(['v1/config', 'v1/index', 'v1/ask', 'v1/crop']);
+const maximumJsonBytes = MAX_RAG_INDEX_BYTES * 2 + 128 * 1024;
+const maximumPdfBytes = 5 * 1024 * 1024;
+const ragEndpoints = new Set(['v1/config', 'v1/answer']);
 const localServiceHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
 
-type RagEndpoint = 'v1/config' | 'v1/index' | 'v1/ask' | 'v1/crop';
-
-export type RagIndexEvent = z.infer<typeof indexEventSchema>;
+type RagEndpoint = 'v1/config' | 'v1/answer';
+export type RagAnswer = z.infer<typeof answerSchema>;
+export type RagInput =
+  | { question: string; pdf: Buffer }
+  | { question: string; index: string };
 
 export class RagUnavailableError extends Error {}
-export class RagCitationNotFoundError extends Error {}
+export class RagBusyError extends Error {}
+export class RagPageLimitError extends Error {}
+export class RagStaleIndexError extends Error {}
 
 export function isAllowedRagServiceUrl(value: string) {
   try {
@@ -61,8 +63,8 @@ export class RagClient {
     const base = this.config.get<string>('RAG_API_URL');
     return Boolean(
       base &&
-      isAllowedRagServiceUrl(base) &&
-      this.config.get<string>('RAG_SERVICE_TOKEN'),
+        isAllowedRagServiceUrl(base) &&
+        this.config.get<string>('RAG_SERVICE_TOKEN'),
     );
   }
 
@@ -76,15 +78,10 @@ export class RagClient {
       throw new RagUnavailableError();
     }
     try {
-      const base = new URL(configuredUrl);
-      return new URL(path, `${base.origin}/`);
+      return new URL(path, `${new URL(configuredUrl).origin}/`);
     } catch {
       throw new RagUnavailableError();
     }
-  }
-
-  private workerPrefix(objectPrefix: string) {
-    return objectPrefix.endsWith('/') ? objectPrefix.slice(0, -1) : objectPrefix;
   }
 
   private headers(json = false) {
@@ -105,10 +102,14 @@ export class RagClient {
   ) {
     const url = this.url(path);
     const request = url.protocol === 'https:' ? httpsRequest : httpRequest;
+    const bytes = body === undefined ? undefined : Buffer.from(body, 'utf8');
+    const requestHeaders = bytes
+      ? { ...headers, 'Content-Length': String(bytes.byteLength) }
+      : headers;
     return new Promise<IncomingMessage>((resolve, reject) => {
-      const outgoing = request(url, { method, headers, signal }, resolve);
+      const outgoing = request(url, { method, headers: requestHeaders, signal }, resolve);
       outgoing.once('error', () => reject(new RagUnavailableError()));
-      outgoing.end(body);
+      outgoing.end(bytes);
     });
   }
 
@@ -127,125 +128,80 @@ export class RagClient {
     ).catch(() => {
       throw new RagUnavailableError();
     });
-    if (response.statusCode !== 200) throw new RagUnavailableError();
+    if (response.statusCode !== 200) {
+      response.destroy();
+      throw new RagUnavailableError();
+    }
     const parsed = fingerprintSchema.safeParse(await this.readJson(response));
     if (!parsed.success) throw new RagUnavailableError();
     return parsed.data.fingerprint;
   }
 
-  async index(
-    objectPrefix: string,
-    maxPages: number,
-    signal: AbortSignal,
-    onEvent: (event: RagIndexEvent) => Promise<void>,
-  ) {
-    const response = await this.request(
-      'v1/index',
-      'POST',
-      { ...this.headers(true), Accept: 'application/x-ndjson' },
-      JSON.stringify({ object_prefix: this.workerPrefix(objectPrefix), max_pages: maxPages }),
-      signal,
-    ).catch(() => {
-      throw new RagUnavailableError();
-    });
-    if (response.statusCode !== 200) throw new RagUnavailableError();
-
-    const decoder = new TextDecoder();
-    let buffer = '';
-    let terminal: RagIndexEvent | undefined;
-    let callbackError: unknown;
-    const consume = async (line: string) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      if (terminal) throw new RagUnavailableError();
-      const parsed = indexEventSchema.safeParse(this.parseJson(trimmed));
-      if (!parsed.success) throw new RagUnavailableError();
-      try {
-        await onEvent(parsed.data);
-      } catch (error) {
-        callbackError = error;
-        throw error;
-      }
-      if (parsed.data.status !== 'indexing') terminal = parsed.data;
-    };
-
-    try {
-      for await (const chunk of response) {
-        buffer += decoder.decode(chunk, { stream: true });
-        if (buffer.length > maximumEventBytes && !buffer.includes('\n')) {
-          throw new RagUnavailableError();
-        }
-        let newline = buffer.indexOf('\n');
-        while (newline !== -1) {
-          const line = buffer.slice(0, newline);
-          buffer = buffer.slice(newline + 1);
-          if (line.length > maximumEventBytes) throw new RagUnavailableError();
-          await consume(line);
-          newline = buffer.indexOf('\n');
-        }
-      }
-      buffer += decoder.decode();
-      if (buffer.length > maximumEventBytes) throw new RagUnavailableError();
-      await consume(buffer);
-    } catch (error) {
-      response.destroy();
-      if (callbackError !== undefined) throw callbackError;
-      if (error instanceof RagUnavailableError) throw error;
-      throw new RagUnavailableError();
-    }
-    if (!terminal) throw new RagUnavailableError();
-    return terminal;
-  }
-
-  async ask(objectPrefix: string, question: string) {
-    const response = await this.request(
-      'v1/ask',
-      'POST',
-      this.headers(true),
-      JSON.stringify({ object_prefix: this.workerPrefix(objectPrefix), question }),
-      this.signal(undefined, 60_000),
-    ).catch(() => {
-      throw new RagUnavailableError();
-    });
-    if (response.statusCode !== 200) throw new RagUnavailableError();
-    const parsed = answerSchema.safeParse(await this.readJson(response));
-    if (!parsed.success) throw new RagUnavailableError();
-    return {
-      answer: parsed.data.answer,
-      citations: parsed.data.citations.map(({ chunk_id, page }) => ({
-        chunkId: chunk_id,
-        page,
-      })),
-    };
-  }
-
-  async crop(objectPrefix: string, chunkId: string) {
-    const response = await this.request(
-      'v1/crop',
-      'POST',
-      this.headers(true),
-      JSON.stringify({ object_prefix: this.workerPrefix(objectPrefix), chunk_id: chunkId }),
-      this.signal(undefined, 30_000),
-    ).catch(() => {
-      throw new RagUnavailableError();
-    });
-    if (response.statusCode === 404) throw new RagCitationNotFoundError();
+  async answer(input: RagInput, signal?: AbortSignal): Promise<RagAnswer> {
+    const hasPdf = 'pdf' in input;
     if (
-      response.statusCode !== 200 ||
-      !String(response.headers['content-type'] ?? '')
-        .toLowerCase()
-        .startsWith('image/png')
+      !input.question.trim() ||
+      input.question.length > 4000 ||
+      (hasPdf && (!Buffer.isBuffer(input.pdf) || input.pdf.byteLength > maximumPdfBytes)) ||
+      (!hasPdf && Buffer.byteLength(input.index, 'utf8') > MAX_RAG_INDEX_BYTES)
     ) {
       throw new RagUnavailableError();
     }
-    const declaredLength = Number(response.headers['content-length']);
-    if (Number.isFinite(declaredLength) && declaredLength > maximumCropBytes) {
+    const body = JSON.stringify(
+      hasPdf
+        ? { question: input.question, pdf_base64: input.pdf.toString('base64') }
+        : { question: input.question, index: input.index },
+    );
+    if (Buffer.byteLength(body, 'utf8') > maximumJsonBytes) {
       throw new RagUnavailableError();
     }
-    return this.readBuffer(response, maximumCropBytes);
+
+    const response = await this.request(
+      'v1/answer',
+      'POST',
+      this.headers(true),
+      body,
+      this.signal(signal, this.answerTimeoutMs),
+    ).catch(() => {
+      throw new RagUnavailableError();
+    });
+    if (response.statusCode === 429) {
+      response.destroy();
+      throw new RagBusyError();
+    }
+    if (response.statusCode === 413 && hasPdf) {
+      response.destroy();
+      throw new RagPageLimitError();
+    }
+    if (response.statusCode === 409 && !hasPdf) {
+      response.destroy();
+      throw new RagStaleIndexError();
+    }
+    if (response.statusCode !== 200) {
+      response.destroy();
+      throw new RagUnavailableError();
+    }
+
+    const parsed = answerSchema.safeParse(await this.readJson(response));
+    if (
+      !parsed.success ||
+      (hasPdf && !parsed.data.index) ||
+      (!hasPdf && parsed.data.index !== undefined) ||
+      (parsed.success &&
+        parsed.data.index !== undefined &&
+        Buffer.byteLength(parsed.data.index, 'utf8') > MAX_RAG_INDEX_BYTES)
+    ) {
+      throw new RagUnavailableError();
+    }
+    return parsed.data;
   }
 
   private async readJson(response: IncomingMessage) {
+    const declaredLength = Number(response.headers['content-length']);
+    if (Number.isFinite(declaredLength) && declaredLength > maximumJsonBytes) {
+      response.destroy();
+      throw new RagUnavailableError();
+    }
     const body = await this.readBuffer(response, maximumJsonBytes);
     try {
       return JSON.parse(body.toString('utf8')) as unknown;
@@ -272,11 +228,7 @@ export class RagClient {
     return Buffer.concat(chunks, totalBytes);
   }
 
-  private parseJson(value: string) {
-    try {
-      return JSON.parse(value) as unknown;
-    } catch {
-      throw new RagUnavailableError();
-    }
+  private get answerTimeoutMs() {
+    return this.config.get<number>('RAG_INDEX_TIMEOUT_MS') ?? 4 * 60_000;
   }
 }

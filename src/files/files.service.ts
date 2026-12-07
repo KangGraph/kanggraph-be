@@ -17,6 +17,19 @@ export const FILES_BUCKET = 'kanggraph-files';
 const bucket = FILES_BUCKET;
 const uuidPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ragFingerprintPattern = /^[A-Za-z0-9_-]{1,128}$/;
+export const MAX_RAG_INDEX_BYTES = 8 * 1024 * 1024;
+
+export function ragIndexObjectKey(owner: string, id: string, fingerprint: string) {
+  if (
+    !uuidPattern.test(owner) ||
+    !uuidPattern.test(id) ||
+    !ragFingerprintPattern.test(fingerprint)
+  ) {
+    throw new Error('Invalid RAG index key');
+  }
+  return `rag-index/v1/${owner}/${id}/${fingerprint}.json`;
+}
 const allowed = new Set([
   'image/png',
   'image/jpeg',
@@ -80,7 +93,7 @@ export class FilesService {
 
   async getOwned(owner: string, id: string) {
     const { rows } = await this.db.query(
-      'SELECT filename,mime_type AS "mimeType",path FROM files WHERE id=$1 AND user_id=$2',
+      'SELECT filename,mime_type AS "mimeType",size,path FROM files WHERE id=$1 AND user_id=$2',
       [id, owner],
     );
     if (!rows[0] || rows[0].path !== id || !uuidPattern.test(id)) {
@@ -96,6 +109,7 @@ export class FilesService {
         body: Buffer.from(await object.Body.transformToByteArray()),
         name: rows[0].filename as string,
         type: rows[0].mimeType as string,
+        size: rows[0].size as number,
       };
     } catch (error) {
       if (
@@ -106,6 +120,45 @@ export class FilesService {
       }
       throw error;
     }
+  }
+
+  async getRagIndex(owner: string, id: string, fingerprint: string) {
+    const Key = ragIndexObjectKey(owner, id, fingerprint);
+    let object;
+    try {
+      object = await this.storage.send(new GetObjectCommand({ Bucket: bucket, Key }));
+    } catch (error) {
+      const failure = error as { name?: string; $metadata?: { httpStatusCode?: number } };
+      if (failure.name === 'NoSuchKey' || failure.$metadata?.httpStatusCode === 404) {
+        return undefined;
+      }
+      throw error;
+    }
+    if (!object.Body || (object.ContentLength ?? 0) > MAX_RAG_INDEX_BYTES) {
+      throw new Error('Invalid RAG index object');
+    }
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    for await (const chunk of object.Body as AsyncIterable<Uint8Array>) {
+      const bytes = Buffer.from(chunk);
+      totalBytes += bytes.byteLength;
+      if (totalBytes > MAX_RAG_INDEX_BYTES) throw new Error('Invalid RAG index object');
+      chunks.push(bytes);
+    }
+    return Buffer.concat(chunks, totalBytes).toString('utf8');
+  }
+
+  async putRagIndex(owner: string, id: string, fingerprint: string, index: string) {
+    const Body = Buffer.from(index, 'utf8');
+    if (Body.byteLength > MAX_RAG_INDEX_BYTES) throw new Error('Invalid RAG index object');
+    await this.storage.send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: ragIndexObjectKey(owner, id, fingerprint),
+        Body,
+        ContentType: 'application/json',
+      }),
+    );
   }
 
   async dataUrl(owner: string, id: string) {

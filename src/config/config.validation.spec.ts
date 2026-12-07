@@ -20,13 +20,10 @@ describe('validateEnvironment', () => {
       RAG_ENABLED: false,
       RAG_MAX_UPLOAD_BYTES: 5 * 1024 * 1024,
       RAG_MAX_PAGES: 10,
-      RAG_MAX_CONCURRENT_JOBS: 1,
       RAG_INDEX_TIMEOUT_MS: 4 * 60 * 1000,
-      RAG_DOCUMENT_TTL_HOURS: 24,
     });
     expect(validateEnvironment(required).RAG_API_URL).toBeUndefined();
     expect(validateEnvironment(required).RAG_SERVICE_TOKEN).toBeUndefined();
-    expect(validateEnvironment(required).RAG_S3_BUCKET).toBeUndefined();
     expect(
       validateEnvironment({
         ...required,
@@ -38,30 +35,20 @@ describe('validateEnvironment', () => {
     ).toBe(false);
   });
 
-  it('accepts explicit private worker and queue limits', () => {
+  it('accepts a private worker and bounded RAG limits', () => {
     expect(
       validateEnvironment({
         ...required,
         RAG_ENABLED: 'true',
         RAG_API_URL: 'http://rag.internal',
         RAG_SERVICE_TOKEN: 'local-test-token',
-        RAG_S3_BUCKET: 'kanggraph-rag-local',
-        RAG_S3_ENDPOINT_URL: 'http://127.0.0.1:9000',
-        RAG_S3_REGION: 'local-1',
-        RAG_S3_ACCESS_KEY_ID: 'rag-local-key',
-        RAG_S3_SECRET_ACCESS_KEY: 'rag-local-secret',
-        RAG_MAX_CONCURRENT_JOBS: '4',
-        RAG_MAX_PAGES: '80',
+        RAG_MAX_PAGES: '10',
       }),
     ).toMatchObject({
       RAG_ENABLED: true,
       RAG_API_URL: 'http://rag.internal',
       RAG_SERVICE_TOKEN: 'local-test-token',
-      RAG_S3_BUCKET: 'kanggraph-rag-local',
-      RAG_S3_ENDPOINT_URL: 'http://127.0.0.1:9000',
-      RAG_S3_REGION: 'local-1',
-      RAG_MAX_CONCURRENT_JOBS: 4,
-      RAG_MAX_PAGES: 80,
+      RAG_MAX_PAGES: 10,
     });
   });
 
@@ -80,7 +67,7 @@ describe('validateEnvironment', () => {
       }),
     ).toThrow();
     expect(() =>
-      validateEnvironment({ ...required, RAG_MAX_CONCURRENT_JOBS: 0 }),
+      validateEnvironment({ ...required, RAG_MAX_PAGES: 11 }),
     ).toThrow();
     expect(() =>
       validateEnvironment({ ...required, RAG_ENABLED: 'yes' }),
