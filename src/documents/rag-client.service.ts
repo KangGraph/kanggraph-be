@@ -39,11 +39,12 @@ export class RagStaleIndexError extends Error {}
 export function isAllowedRagServiceUrl(value: string) {
   try {
     const url = new URL(value);
-    const internalHost = url.hostname.endsWith('.internal');
+    const privateHost =
+      url.hostname.endsWith('.internal') || url.hostname.endsWith('.flycast');
     const localHost = localServiceHosts.has(url.hostname);
     return (
       ['http:', 'https:'].includes(url.protocol) &&
-      (internalHost || (localHost && process.env.NODE_ENV !== 'production')) &&
+      (privateHost || (localHost && process.env.NODE_ENV !== 'production')) &&
       !url.username &&
       !url.password &&
       url.pathname === '/' &&
