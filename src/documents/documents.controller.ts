@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
@@ -15,10 +16,13 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import type { Request, Response } from 'express';
 import { AuthService } from '../auth/auth.service.js';
 import { type UploadedFile } from '../files/files.service.js';
-import { documentIdSchema, documentQuestionSchema } from './documents.schemas.js';
+import {
+  documentIdSchema,
+  documentQuestionSchema,
+} from './documents.schemas.js';
 import { DocumentsService } from './documents.service.js';
 
-const maximumMultipartBytes = 25 * 1024 * 1024;
+const maximumMultipartBytes = 5 * 1024 * 1024;
 
 @Controller('documents')
 export class DocumentsController {
@@ -31,6 +35,13 @@ export class DocumentsController {
     return req.cookies?.kg_session as string | undefined;
   }
 
+  @Get('config')
+  async config(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    await this.auth.user(this.token(req));
+    res.setHeader('Cache-Control', 'private, no-store');
+    return this.documents.publicConfig();
+  }
+
   @Post()
   @HttpCode(202)
   @UseInterceptors(
@@ -40,9 +51,15 @@ export class DocumentsController {
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
     @UploadedFileParam() file: UploadedFile | undefined,
+    @Body('acceptProcessing') acceptProcessing?: string,
     @Headers('idempotency-key') idempotencyKey?: string,
   ) {
     const user = await this.auth.user(this.token(req));
+    if (acceptProcessing !== 'true') {
+      throw new BadRequestException(
+        'Explicit consent is required to process this PDF',
+      );
+    }
     res.setHeader('Cache-Control', 'private, no-store');
     return this.documents.upload(user.id, file, idempotencyKey);
   }
