@@ -15,16 +15,21 @@ import {
   S3Client,
 } from '@aws-sdk/client-s3';
 import { randomUUID, createHash } from 'node:crypto';
-import { FILES_BUCKET, type UploadedFile } from '../files/files.service.js';
-import { DocumentsRepository, type DocumentJob, type DocumentRow } from './documents.repository.js';
+import type { UploadedFile } from '../files/files.service.js';
+import {
+  DocumentsRepository,
+  type DocumentJob,
+  type DocumentRow,
+} from './documents.repository.js';
 import type { DocumentStatus } from './documents.schemas.js';
 import {
   RagCitationNotFoundError,
   RagClient,
   type RagIndexEvent,
 } from './rag-client.service.js';
+import { RAG_S3_CLIENT, readRagStorageConfig } from './rag-storage.js';
 
-const defaultMaximumBytes = 25 * 1024 * 1024;
+const defaultMaximumBytes = 5 * 1024 * 1024;
 const uploadTimeoutMs = 120_000;
 const uploadLeaseMs = uploadTimeoutMs + 60_000;
 const cleanupLeaseMs = 10 * 60_000;
@@ -39,20 +44,26 @@ class PageLimitError extends Error {}
 @Injectable()
 export class DocumentsService {
   constructor(
-    @Inject(S3Client) private readonly storage: S3Client,
+    @Inject(RAG_S3_CLIENT) private readonly storage: S3Client | undefined,
     private readonly config: ConfigService,
     private readonly repository: DocumentsRepository,
     private readonly rag: RagClient,
   ) {}
 
-  async upload(userId: string, file: UploadedFile | undefined, idempotencyKey?: string) {
+  async upload(
+    userId: string,
+    file: UploadedFile | undefined,
+    idempotencyKey?: string,
+  ) {
     this.assertAvailable();
     if (!file || !Buffer.isBuffer(file.buffer)) {
       throw new BadRequestException('A PDF file is required');
     }
-    const maxBytes = this.config.get<number>('RAG_MAX_UPLOAD_BYTES') ?? defaultMaximumBytes;
+    const maxBytes = this.maxUploadBytes;
     if (file.size > maxBytes || file.buffer.byteLength > maxBytes) {
-      throw new PayloadTooLargeException('PDF exceeds the configured size limit');
+      throw new PayloadTooLargeException(
+        'PDF exceeds the configured size limit',
+      );
     }
     if (file.mimetype !== 'application/pdf' || !this.isPdf(file.buffer)) {
       throw new BadRequestException('File must be a valid PDF');
@@ -61,7 +72,9 @@ export class DocumentsService {
       throw new BadRequestException('Invalid Idempotency-Key');
     }
 
-    const contentSha256 = createHash('sha256').update(file.buffer).digest('hex');
+    const contentSha256 = createHash('sha256')
+      .update(file.buffer)
+      .digest('hex');
     let fingerprint: string;
     try {
       fingerprint = await this.rag.fingerprint();
@@ -84,7 +97,9 @@ export class DocumentsService {
         byIdempotency.contentSha256 !== contentSha256 ||
         byIdempotency.fingerprint !== fingerprint
       ) {
-        throw new ConflictException('Idempotency-Key was already used for another document');
+        throw new ConflictException(
+          'Idempotency-Key was already used for another document',
+        );
       }
       return this.toStatus(byIdempotency);
     }
@@ -121,7 +136,9 @@ export class DocumentsService {
           existingByKey.contentSha256 !== contentSha256 ||
           existingByKey.fingerprint !== fingerprint
         ) {
-          throw new ConflictException('Idempotency-Key was already used for another document');
+          throw new ConflictException(
+            'Idempotency-Key was already used for another document',
+          );
         }
         return this.toStatus(existingByKey);
       }
@@ -135,9 +152,10 @@ export class DocumentsService {
     }
 
     try {
-      await this.storage.send(
+      const { client, bucket } = this.requireRagStorage();
+      await client.send(
         new PutObjectCommand({
-          Bucket: FILES_BUCKET,
+          Bucket: bucket,
           Key: `${objectPrefix}source.pdf`,
           Body: file.buffer,
           ContentType: 'application/pdf',
@@ -148,7 +166,9 @@ export class DocumentsService {
       if (!queued) throw new Error('Upload lease was lost');
       return this.toStatus(queued);
     } catch {
-      await this.repository.failUpload(id, leaseToken, this.indexTimeoutMs).catch(() => undefined);
+      await this.repository
+        .failUpload(id, leaseToken, this.indexTimeoutMs)
+        .catch(() => undefined);
       throw new ServiceUnavailableException('Document upload failed');
     }
   }
@@ -162,9 +182,12 @@ export class DocumentsService {
   async ask(userId: string, id: string, question: string) {
     const row = await this.repository.findOwnedStatus(userId, id);
     if (!row) throw new NotFoundException('Document not found');
-    if (row.status !== 'ready') throw new ConflictException('Document is not ready');
+    if (row.status !== 'ready')
+      throw new ConflictException('Document is not ready');
     if (!question.trim() || question.length > 4000) {
-      throw new BadRequestException('Question must contain 1 to 4000 characters');
+      throw new BadRequestException(
+        'Question must contain 1 to 4000 characters',
+      );
     }
     this.assertAvailable();
     try {
@@ -177,7 +200,8 @@ export class DocumentsService {
   async crop(userId: string, id: string, chunkId: string) {
     const row = await this.repository.findOwnedStatus(userId, id);
     if (!row) throw new NotFoundException('Document not found');
-    if (row.status !== 'ready') throw new ConflictException('Document is not ready');
+    if (row.status !== 'ready')
+      throw new ConflictException('Document is not ready');
     if (!/^[A-Za-z0-9._:-]{1,256}$/.test(chunkId)) {
       throw new NotFoundException('Citation not found');
     }
@@ -256,9 +280,18 @@ export class DocumentsService {
         },
       );
       if (this.exceedsPageLimit(terminal)) {
-        await this.repository.completeFailed(job.id, job.leaseToken, pageLimitFailure, this.toProgress(terminal));
+        await this.repository.completeFailed(
+          job.id,
+          job.leaseToken,
+          pageLimitFailure,
+          this.toProgress(terminal),
+        );
       } else if (terminal.status === 'ready') {
-        await this.repository.completeReady(job.id, job.leaseToken, this.toProgress(terminal));
+        await this.repository.completeReady(
+          job.id,
+          job.leaseToken,
+          this.toProgress(terminal),
+        );
       } else {
         await this.repository.completeFailed(
           job.id,
@@ -270,12 +303,25 @@ export class DocumentsService {
     } catch (error) {
       if (error instanceof PageLimitError) {
         leaseController.abort();
-        await this.repository.completeFailed(job.id, job.leaseToken, pageLimitFailure);
+        await this.repository.completeFailed(
+          job.id,
+          job.leaseToken,
+          pageLimitFailure,
+        );
         return;
       }
-      if (error instanceof LeaseLostError || leaseController.signal.aborted) return;
-      const delayMs = Math.min(30_000 * 2 ** Math.max(job.attempts - 1, 0), 300_000);
-      await this.repository.retryOrFail(job.id, job.leaseToken, maximumAttempts, delayMs);
+      if (error instanceof LeaseLostError || leaseController.signal.aborted)
+        return;
+      const delayMs = Math.min(
+        30_000 * 2 ** Math.max(job.attempts - 1, 0),
+        300_000,
+      );
+      await this.repository.retryOrFail(
+        job.id,
+        job.leaseToken,
+        maximumAttempts,
+        delayMs,
+      );
     } finally {
       clearInterval(heartbeat);
     }
@@ -293,13 +339,14 @@ export class DocumentsService {
           throw new Error('Invalid stored object prefix');
         }
         await this.deletePrefix(document.objectPrefix);
-        await this.repository.deleteAfterCleanup(document.id, document.leaseToken);
-      } catch {
-        await this.repository.retryCleanup(
+        await this.repository.deleteAfterCleanup(
           document.id,
           document.leaseToken,
-          cleanupRetryMs,
-        ).catch(() => undefined);
+        );
+      } catch {
+        await this.repository
+          .retryCleanup(document.id, document.leaseToken, cleanupRetryMs)
+          .catch(() => undefined);
       }
     }
   }
@@ -307,9 +354,10 @@ export class DocumentsService {
   private async deletePrefix(prefix: string) {
     let continuationToken: string | undefined;
     do {
-      const page = await this.storage.send(
+      const { client, bucket } = this.requireRagStorage();
+      const page = await client.send(
         new ListObjectsV2Command({
-          Bucket: FILES_BUCKET,
+          Bucket: bucket,
           Prefix: prefix,
           ContinuationToken: continuationToken,
         }),
@@ -319,9 +367,9 @@ export class DocumentsService {
         .map(({ Key }) => Key)
         .filter((key): key is string => Boolean(key && key.startsWith(prefix)));
       if (keys.length) {
-        const result = await this.storage.send(
+        const result = await client.send(
           new DeleteObjectsCommand({
-            Bucket: FILES_BUCKET,
+            Bucket: bucket,
             Delete: { Objects: keys.map((Key) => ({ Key })), Quiet: true },
           }),
           { abortSignal: AbortSignal.timeout(30_000) },
@@ -331,13 +379,16 @@ export class DocumentsService {
       if (page.IsTruncated && !page.NextContinuationToken) {
         throw new Error('Object listing did not advance');
       }
-      continuationToken = page.IsTruncated ? page.NextContinuationToken : undefined;
+      continuationToken = page.IsTruncated
+        ? page.NextContinuationToken
+        : undefined;
     } while (continuationToken);
   }
 
   private toStatus(row: DocumentRow): DocumentStatus {
     const status = row.status === 'uploading' ? 'queued' : row.status;
-    if (status === 'deleting') throw new NotFoundException('Document not found');
+    if (status === 'deleting')
+      throw new NotFoundException('Document not found');
     return {
       id: row.id,
       name: row.name,
@@ -357,13 +408,21 @@ export class DocumentsService {
   }
 
   private safeFilename(originalname: string) {
-    const filename = (originalname ?? '').replace(/\\/g, '/').split('/').at(-1) ?? '';
-    return filename.replace(/\p{Cc}/gu, '').trim().slice(0, 255) || 'document.pdf';
+    const filename =
+      (originalname ?? '').replace(/\\/g, '/').split('/').at(-1) ?? '';
+    return (
+      filename
+        .replace(/\p{Cc}/gu, '')
+        .trim()
+        .slice(0, 255) || 'document.pdf'
+    );
   }
 
   private safeFailure(error: string | null) {
     const message = error?.toLowerCase() ?? '';
-    return /(?:page|pages).{0,40}(?:limit|maximum|exceed)|(?:limit|maximum|exceed).{0,40}(?:page|pages)/.test(message)
+    return /(?:page|pages).{0,40}(?:limit|maximum|exceed)|(?:limit|maximum|exceed).{0,40}(?:page|pages)/.test(
+      message,
+    )
       ? pageLimitFailure
       : userSafeFailure;
   }
@@ -377,12 +436,18 @@ export class DocumentsService {
   }
 
   private exceedsPageLimit(event: RagIndexEvent) {
-    return (event.page ?? 0) > this.maxPages || (event.total_pages ?? 0) > this.maxPages;
+    return (
+      (event.page ?? 0) > this.maxPages ||
+      (event.total_pages ?? 0) > this.maxPages
+    );
   }
 
   private safeObjectPrefix(prefix: string, userId: string) {
-    return /^rag\/[0-9a-f-]{36}\/[0-9a-f]{64}\/[A-Za-z0-9_-]{1,128}\/[0-9a-f-]{36}\/$/.test(prefix) &&
-      prefix.startsWith(`rag/${userId}/`);
+    return (
+      /^rag\/[0-9a-f-]{36}\/[0-9a-f]{64}\/[A-Za-z0-9_-]{1,128}\/[0-9a-f-]{36}\/$/.test(
+        prefix,
+      ) && prefix.startsWith(`rag/${userId}/`)
+    );
   }
 
   private isUniqueViolation(error: unknown) {
@@ -401,39 +466,65 @@ export class DocumentsService {
   }
 
   private isAvailable() {
-    return this.rag.isConfigured() && this.storageConfigured();
+    return (
+      this.config.get<boolean>('RAG_ENABLED') === true &&
+      this.rag.isConfigured() &&
+      this.storageConfigured()
+    );
   }
 
   private storageConfigured() {
-    return Boolean(
-      this.config.get<string>('AWS_ENDPOINT_URL_S3') &&
-      this.config.get<string>('AWS_ACCESS_KEY_ID') &&
-      this.config.get<string>('AWS_SECRET_ACCESS_KEY') &&
-      this.config.get<string>('AWS_REGION'),
-    );
+    return Boolean(this.storage && readRagStorageConfig(this.config));
+  }
+
+  private requireRagStorage() {
+    const config = readRagStorageConfig(this.config);
+    if (!this.storage || !config) {
+      throw new ServiceUnavailableException('Document RAG is unavailable');
+    }
+    return { client: this.storage, bucket: config.bucket };
+  }
+
+  publicConfig() {
+    return {
+      enabled: this.isAvailable(),
+      maxUploadBytes: this.maxUploadBytes,
+      maxPages: this.maxPages,
+      ttlHours: this.documentTtlHours,
+    };
   }
 
   get concurrencyLimit() {
     return this.maxConcurrency;
   }
 
+  private get maxUploadBytes() {
+    return (
+      this.config.get<number>('RAG_MAX_UPLOAD_BYTES') ?? defaultMaximumBytes
+    );
+  }
+
   private get maxConcurrency() {
-    return this.config.get<number>('RAG_MAX_CONCURRENT_JOBS') ?? 2;
+    return this.config.get<number>('RAG_MAX_CONCURRENT_JOBS') ?? 1;
   }
 
   private get maxPages() {
-    return this.config.get<number>('RAG_MAX_PAGES') ?? 200;
+    return this.config.get<number>('RAG_MAX_PAGES') ?? 10;
   }
 
   private get indexTimeoutMs() {
-    return this.config.get<number>('RAG_INDEX_TIMEOUT_MS') ?? 30 * 60_000;
+    return this.config.get<number>('RAG_INDEX_TIMEOUT_MS') ?? 4 * 60_000;
   }
 
   private get leaseMs() {
     return this.indexTimeoutMs + 60_000;
   }
 
+  private get documentTtlHours() {
+    return this.config.get<number>('RAG_DOCUMENT_TTL_HOURS') ?? 24;
+  }
+
   private get documentTtlMs() {
-    return (this.config.get<number>('RAG_DOCUMENT_TTL_HOURS') ?? 24) * 60 * 60_000;
+    return this.documentTtlHours * 60 * 60_000;
   }
 }

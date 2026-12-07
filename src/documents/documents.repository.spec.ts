@@ -1,6 +1,9 @@
 import type { Pool } from 'pg';
 import { describe, expect, it, vi } from 'vitest';
-import { DocumentsRepository, type DocumentRow } from './documents.repository.js';
+import {
+  DocumentsRepository,
+  type DocumentRow,
+} from './documents.repository.js';
 
 const jobRow: DocumentRow = {
   id: '12345678-1234-4234-8234-123456789abc',
@@ -21,7 +24,10 @@ const jobRow: DocumentRow = {
 function setup(query: ReturnType<typeof vi.fn>) {
   const client = { query, release: vi.fn() };
   const pool = { connect: vi.fn().mockResolvedValue(client) };
-  return { client, repository: new DocumentsRepository(pool as unknown as Pool) };
+  return {
+    client,
+    repository: new DocumentsRepository(pool as unknown as Pool),
+  };
 }
 
 describe('DocumentsRepository', () => {
@@ -35,7 +41,9 @@ describe('DocumentsRepository', () => {
       expect.stringContaining("status='uploading' AND lease_expires_at<=now()"),
       [30 * 60_000],
     );
-    expect(query.mock.calls[0][0]).toContain("lease_expires_at + ($1 * interval '1 millisecond')");
+    expect(query.mock.calls[0][0]).toContain(
+      "lease_expires_at + ($1 * interval '1 millisecond')",
+    );
   });
 });
 
@@ -47,10 +55,19 @@ describe('DocumentsRepository.claimNext', () => {
     });
     const { client, repository } = setup(query);
 
-    await expect(repository.claimNext(2, 31 * 60_000, 61 * 60_000)).resolves.toBeUndefined();
+    await expect(
+      repository.claimNext(2, 31 * 60_000, 61 * 60_000),
+    ).resolves.toBeUndefined();
 
-    expect(query).toHaveBeenCalledWith('SELECT pg_advisory_xact_lock($1::bigint)', ['724031982142']);
-    expect(query.mock.calls.some(([text]) => text.includes('FOR UPDATE SKIP LOCKED'))).toBe(false);
+    expect(query).toHaveBeenCalledWith(
+      'SELECT pg_advisory_xact_lock($1::bigint)',
+      ['724031982142'],
+    );
+    expect(
+      query.mock.calls.some(([text]) =>
+        text.includes('FOR UPDATE SKIP LOCKED'),
+      ),
+    ).toBe(false);
     expect(query).toHaveBeenCalledWith('COMMIT');
     expect(client.release).toHaveBeenCalledOnce();
   });
@@ -59,7 +76,7 @@ describe('DocumentsRepository.claimNext', () => {
     const query = vi.fn(async (text: string) => {
       if (text.includes('count(*)')) return { rows: [{ count: '0' }] };
       if (text.includes('FOR UPDATE SKIP LOCKED')) return { rows: [jobRow] };
-      if (text.includes('SET status=\'indexing\'')) {
+      if (text.includes("SET status='indexing'")) {
         return { rows: [{ ...jobRow, attempts: 2 }], rowCount: 1 };
       }
       return { rows: [], rowCount: 0 };
@@ -75,12 +92,21 @@ describe('DocumentsRepository.claimNext', () => {
       attempts: 2,
     });
     expect(job?.leaseToken).toMatch(/^[0-9a-f-]{36}$/);
-    expect(query.mock.calls.find(([text]) => text.includes('FOR UPDATE SKIP LOCKED'))?.[0]).toContain(
-      "status='queued'",
-    );
-    expect(query.mock.calls.find(([text]) => text.includes('SET status=\'indexing\''))?.[0]).toContain(
-      'available_at=now()+($4 * interval',
-    );
+    expect(
+      query.mock.calls.find(([text]) =>
+        text.includes('FOR UPDATE SKIP LOCKED'),
+      )?.[0],
+    ).toContain("status='queued'");
+    expect(
+      query.mock.calls.find(([text]) =>
+        text.includes('FOR UPDATE SKIP LOCKED'),
+      )?.[0],
+    ).toContain('expires_at>now()');
+    expect(
+      query.mock.calls.find(([text]) =>
+        text.includes("SET status='indexing'"),
+      )?.[0],
+    ).toContain('available_at=now()+($4 * interval');
     expect(query).toHaveBeenCalledWith('COMMIT');
   });
 });

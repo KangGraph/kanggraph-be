@@ -5,7 +5,7 @@ import {
   streamText,
   type UIMessage,
 } from 'ai';
-import { NotFoundException } from '@nestjs/common';
+import { NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { ChatsService } from './chats.service.js';
 
 vi.mock('ai', async (importOriginal) => {
@@ -33,7 +33,9 @@ function setup(existingMessages: unknown[] = []) {
     provider: vi.fn().mockReturnValue({}),
   };
   const documents = {
-    ask: vi.fn().mockResolvedValue({ answer: 'From the document.', citations: [] }),
+    ask: vi
+      .fn()
+      .mockResolvedValue({ answer: 'From the document.', citations: [] }),
   };
   const service = new ChatsService(
     repository as never,
@@ -140,30 +142,52 @@ describe('ChatsService', () => {
     expect(stream).toContain('source-url');
     expect(stream).toContain('/api/v1/documents/d1/citations/chunk-1/crop');
     expect(stream).toContain('Page 3');
-    expect(repository.saveMessage).toHaveBeenNthCalledWith(
-      1,
-      'c1',
-      'user',
-      [{ type: 'text', text: 'What is the contract term?' }],
-    );
+    expect(repository.saveMessage).toHaveBeenNthCalledWith(1, 'c1', 'user', [
+      { type: 'text', text: 'What is the contract term?' },
+    ]);
     expect(repository.saveMessage).toHaveBeenNthCalledWith(
       2,
       'c1',
       'assistant',
       expect.arrayContaining([
         expect.objectContaining({ type: 'source-url', title: 'Page 3' }),
-        expect.objectContaining({ type: 'text', text: 'The contract says 30 days.' }),
+        expect.objectContaining({
+          type: 'text',
+          text: 'The contract says 30 days.',
+        }),
       ]),
     );
   });
 
   it('does not invoke the RAG worker or save a message when document access fails', async () => {
     const { documents, repository, service } = setup();
-    documents.ask.mockRejectedValue(new NotFoundException('Document not found'));
+    documents.ask.mockRejectedValue(
+      new NotFoundException('Document not found'),
+    );
 
     await expect(
-      service.stream('c1', 'u1', [userMessage('Question')], 'm1', 'other-owner-doc'),
+      service.stream(
+        'c1',
+        'u1',
+        [userMessage('Question')],
+        'm1',
+        'other-owner-doc',
+      ),
     ).rejects.toThrow('Document not found');
+
+    expect(streamText).not.toHaveBeenCalled();
+    expect(repository.saveMessage).not.toHaveBeenCalled();
+  });
+
+  it('does not fall back to generic chat when an explicit RAG query is disabled', async () => {
+    const { documents, repository, service } = setup();
+    documents.ask.mockRejectedValue(
+      new ServiceUnavailableException('Document RAG is unavailable'),
+    );
+
+    await expect(
+      service.stream('c1', 'u1', [userMessage('Question')], 'm1', 'd1'),
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
 
     expect(streamText).not.toHaveBeenCalled();
     expect(repository.saveMessage).not.toHaveBeenCalled();
