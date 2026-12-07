@@ -1,4 +1,5 @@
-import { integer, jsonb, pgTable, text, timestamp, uuid, uniqueIndex } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
+import { check, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core';
 
 export const users = pgTable('users', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -64,3 +65,41 @@ export const files = pgTable('files', {
   size: integer('size').notNull(),
   path: text('path').notNull(),
 });
+
+const activeDocumentStatuses = "'uploading','queued','indexing','ready'";
+export const ragDocuments = pgTable('rag_documents', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'restrict' }),
+  name: text('name').notNull(),
+  contentSha256: text('content_sha256').notNull(),
+  fingerprint: text('fingerprint').notNull(),
+  objectPrefix: text('object_prefix').notNull(),
+  status: text('status').notNull(),
+  stage: text('stage').notNull(),
+  page: integer('page'),
+  totalPages: integer('total_pages'),
+  error: text('error'),
+  attempts: integer('attempts').notNull().default(0),
+  availableAt: timestamp('available_at', { withTimezone: true }).notNull().defaultNow(),
+  idempotencyKey: text('idempotency_key'),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  leaseToken: uuid('lease_token'),
+  leaseExpiresAt: timestamp('lease_expires_at', { withTimezone: true }),
+  cleanupAfter: timestamp('cleanup_after', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  check('rag_documents_status_check', sql`${table.status} IN ('uploading','queued','indexing','ready','failed','deleting')`),
+  check('rag_documents_page_check', sql`(${table.page} IS NULL OR ${table.page} > 0) AND (${table.totalPages} IS NULL OR ${table.totalPages} > 0)`),
+  check('rag_documents_attempts_check', sql`${table.attempts} >= 0`),
+  uniqueIndex('rag_documents_object_prefix_unique').on(table.objectPrefix),
+  uniqueIndex('rag_documents_active_content_unique')
+    .on(table.userId, table.contentSha256, table.fingerprint)
+    .where(sql`${table.status} IN (${sql.raw(activeDocumentStatuses)})`),
+  uniqueIndex('rag_documents_active_idempotency_unique')
+    .on(table.userId, table.idempotencyKey)
+    .where(sql`${table.idempotencyKey} IS NOT NULL AND ${table.status} IN (${sql.raw(activeDocumentStatuses)})`),
+  index('rag_documents_queue_idx').on(table.status, table.availableAt, table.createdAt),
+  index('rag_documents_expiry_idx').on(table.expiresAt, table.status),
+  index('rag_documents_lease_idx').on(table.status, table.leaseExpiresAt),
+]);

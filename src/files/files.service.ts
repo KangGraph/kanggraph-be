@@ -13,7 +13,8 @@ import {
 import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 
-const bucket = 'kanggraph-files';
+export const FILES_BUCKET = 'kanggraph-files';
+const bucket = FILES_BUCKET;
 const uuidPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const allowed = new Set([

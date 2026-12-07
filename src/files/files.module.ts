@@ -15,6 +15,6 @@ import { FilesService } from './files.service.js';
       useFactory: () => new S3Client({ forcePathStyle: true }),
     },
   ],
-  exports: [FilesService],
+  exports: [FilesService, S3Client],
 })
 export class FilesModule {}

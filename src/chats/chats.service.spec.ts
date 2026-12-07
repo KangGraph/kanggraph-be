@@ -5,6 +5,7 @@ import {
   streamText,
   type UIMessage,
 } from 'ai';
+import { NotFoundException } from '@nestjs/common';
 import { ChatsService } from './chats.service.js';
 
 vi.mock('ai', async (importOriginal) => {
@@ -31,12 +32,16 @@ function setup(existingMessages: unknown[] = []) {
     list: vi.fn().mockResolvedValue({ models: [{ id: 'm1' }] }),
     provider: vi.fn().mockReturnValue({}),
   };
+  const documents = {
+    ask: vi.fn().mockResolvedValue({ answer: 'From the document.', citations: [] }),
+  };
   const service = new ChatsService(
     repository as never,
     models as never,
     {} as never,
+    documents as never,
   );
-  return { repository, service };
+  return { repository, documents, service };
 }
 
 const userMessage = (text: string) =>
@@ -99,6 +104,71 @@ describe('ChatsService', () => {
     expect(repository.setGeneratedTitle).not.toHaveBeenCalled();
   });
 
+  it('leaves the original chat stream path untouched when ragDocumentId is omitted', async () => {
+    const { documents, service } = setup();
+
+    await service.stream('c1', 'u1', [userMessage('Normal chat')], 'm1');
+
+    expect(documents.ask).not.toHaveBeenCalled();
+    expect(streamText).toHaveBeenCalledTimes(1);
+  });
+
+  it('streams document answers and same-origin page citations through AI SDK SSE', async () => {
+    const { documents, repository, service } = setup();
+    documents.ask.mockResolvedValue({
+      answer: 'The contract says 30 days.',
+      citations: [{ chunkId: 'chunk-1', page: 3 }],
+    });
+
+    const response = await service.stream(
+      'c1',
+      'u1',
+      [userMessage('What is the contract term?')],
+      'm1',
+      'd1',
+    );
+    const contentType = response.headers.get('content-type');
+    const stream = await response.text();
+
+    expect(documents.ask).toHaveBeenCalledWith(
+      'u1',
+      'd1',
+      'What is the contract term?',
+    );
+    expect(streamText).not.toHaveBeenCalled();
+    expect(contentType).toContain('text/event-stream');
+    expect(stream).toContain('source-url');
+    expect(stream).toContain('/api/v1/documents/d1/citations/chunk-1/crop');
+    expect(stream).toContain('Page 3');
+    expect(repository.saveMessage).toHaveBeenNthCalledWith(
+      1,
+      'c1',
+      'user',
+      [{ type: 'text', text: 'What is the contract term?' }],
+    );
+    expect(repository.saveMessage).toHaveBeenNthCalledWith(
+      2,
+      'c1',
+      'assistant',
+      expect.arrayContaining([
+        expect.objectContaining({ type: 'source-url', title: 'Page 3' }),
+        expect.objectContaining({ type: 'text', text: 'The contract says 30 days.' }),
+      ]),
+    );
+  });
+
+  it('does not invoke the RAG worker or save a message when document access fails', async () => {
+    const { documents, repository, service } = setup();
+    documents.ask.mockRejectedValue(new NotFoundException('Document not found'));
+
+    await expect(
+      service.stream('c1', 'u1', [userMessage('Question')], 'm1', 'other-owner-doc'),
+    ).rejects.toThrow('Document not found');
+
+    expect(streamText).not.toHaveBeenCalled();
+    expect(repository.saveMessage).not.toHaveBeenCalled();
+  });
+
   it('returns not found when a vote references no message', async () => {
     const repository = {
       findOwned: vi.fn().mockResolvedValue({ id: 'c1' }),
@@ -106,6 +176,7 @@ describe('ChatsService', () => {
     };
     const service = new ChatsService(
       repository as never,
+      {} as never,
       {} as never,
       {} as never,
     );
