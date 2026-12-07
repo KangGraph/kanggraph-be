@@ -3,9 +3,6 @@ import {
   Body,
   Controller,
   Get,
-  Headers,
-  HttpCode,
-  Param,
   Post,
   Req,
   Res,
@@ -16,10 +13,6 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import type { Request, Response } from 'express';
 import { AuthService } from '../auth/auth.service.js';
 import { type UploadedFile } from '../files/files.service.js';
-import {
-  documentIdSchema,
-  documentQuestionSchema,
-} from './documents.schemas.js';
 import { DocumentsService } from './documents.service.js';
 
 const maximumMultipartBytes = 5 * 1024 * 1024;
@@ -43,7 +36,6 @@ export class DocumentsController {
   }
 
   @Post()
-  @HttpCode(202)
   @UseInterceptors(
     FileInterceptor('file', { limits: { fileSize: maximumMultipartBytes } }),
   )
@@ -52,7 +44,6 @@ export class DocumentsController {
     @Res({ passthrough: true }) res: Response,
     @UploadedFileParam() file: UploadedFile | undefined,
     @Body('acceptProcessing') acceptProcessing?: string,
-    @Headers('idempotency-key') idempotencyKey?: string,
   ) {
     const user = await this.auth.user(this.token(req));
     if (acceptProcessing !== 'true') {
@@ -61,44 +52,6 @@ export class DocumentsController {
       );
     }
     res.setHeader('Cache-Control', 'private, no-store');
-    return this.documents.upload(user.id, file, idempotencyKey);
-  }
-
-  @Get(':id')
-  async status(
-    @Param('id', { schema: documentIdSchema }) id: string,
-    @Req() req: Request,
-    @Res({ passthrough: true }) res: Response,
-  ) {
-    const user = await this.auth.user(this.token(req));
-    res.setHeader('Cache-Control', 'private, no-store');
-    return this.documents.status(user.id, id);
-  }
-
-  @Post(':id/questions')
-  @HttpCode(200)
-  async ask(
-    @Param('id', { schema: documentIdSchema }) id: string,
-    @Req() req: Request,
-    @Res({ passthrough: true }) res: Response,
-    @Body({ schema: documentQuestionSchema }) body: { question: string },
-  ) {
-    const user = await this.auth.user(this.token(req));
-    res.setHeader('Cache-Control', 'private, no-store');
-    return this.documents.ask(user.id, id, body.question);
-  }
-
-  @Get(':id/citations/:chunkId/crop')
-  async crop(
-    @Param('id', { schema: documentIdSchema }) id: string,
-    @Param('chunkId') chunkId: string,
-    @Req() req: Request,
-    @Res() res: Response,
-  ) {
-    const user = await this.auth.user(this.token(req));
-    const crop = await this.documents.crop(user.id, id, chunkId);
-    res.setHeader('Cache-Control', 'private, no-store');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.type('image/png').send(crop);
+    return this.documents.upload(user.id, file, acceptProcessing);
   }
 }

@@ -20,35 +20,19 @@ export function validateEnvironment(env: Record<string, unknown>) {
         .transform((value) => value === 'true'),
       RAG_API_URL: optionalEnvironmentString,
       RAG_SERVICE_TOKEN: optionalEnvironmentString,
-      RAG_S3_BUCKET: optionalEnvironmentString,
-      RAG_S3_ENDPOINT_URL: optionalEnvironmentString,
-      RAG_S3_REGION: optionalEnvironmentString,
-      RAG_S3_ACCESS_KEY_ID: optionalEnvironmentString,
-      RAG_S3_SECRET_ACCESS_KEY: optionalEnvironmentString,
       RAG_MAX_UPLOAD_BYTES: z.coerce
         .number()
         .int()
         .positive()
         .max(maximumUploadBytes)
         .default(5 * 1024 * 1024),
-      RAG_MAX_PAGES: z.coerce.number().int().positive().max(5000).default(10),
-      RAG_MAX_CONCURRENT_JOBS: z.coerce
-        .number()
-        .int()
-        .positive()
-        .max(64)
-        .default(1),
+      RAG_MAX_PAGES: z.coerce.number().int().positive().max(10).default(10),
       RAG_INDEX_TIMEOUT_MS: z.coerce
         .number()
         .int()
         .min(1000)
         .max(2 * 60 * 60 * 1000)
         .default(4 * 60 * 1000),
-      RAG_DOCUMENT_TTL_HOURS: z.coerce
-        .number()
-        .positive()
-        .max(8760)
-        .default(24),
       AWS_ENDPOINT_URL_S3: optionalEnvironmentString,
       AWS_ACCESS_KEY_ID: optionalEnvironmentString,
       AWS_SECRET_ACCESS_KEY: optionalEnvironmentString,

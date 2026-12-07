@@ -1,7 +1,15 @@
-import { createServer, type IncomingMessage } from 'node:http';
+import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { describe, expect, it } from 'vitest';
-import { isAllowedRagServiceUrl, RagClient } from './rag-client.service.js';
+import { MAX_RAG_INDEX_BYTES } from '../files/files.service.js';
+import {
+  isAllowedRagServiceUrl,
+  RagBusyError,
+  RagClient,
+  RagPageLimitError,
+  RagStaleIndexError,
+  RagUnavailableError,
+} from './rag-client.service.js';
 
 async function bodyText(request: IncomingMessage) {
   const chunks: Buffer[] = [];
@@ -9,69 +17,166 @@ async function bodyText(request: IncomingMessage) {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+async function startServer(handler: (request: IncomingMessage, response: import('node:http').ServerResponse) => void | Promise<void>) {
+  const server = createServer(handler);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address() as AddressInfo;
+  const config = {
+    get: (key: string) =>
+      ({
+        RAG_API_URL: `http://127.0.0.1:${address.port}`,
+        RAG_SERVICE_TOKEN: 'local-test-token',
+        RAG_INDEX_TIMEOUT_MS: 2000,
+      })[key],
+  };
+  return { client: new RagClient(config as never), server };
+}
+
+async function stopServer(server: Server) {
+  await new Promise<void>((resolve, reject) =>
+    server.close((error) => (error ? reject(error) : resolve())),
+  );
+}
+
 describe('RagClient', () => {
-  it('allows only the private worker host or a local development endpoint', () => {
+  it('allows only a private worker host or local development endpoint', () => {
     expect(isAllowedRagServiceUrl('http://rag.internal')).toBe(true);
     expect(isAllowedRagServiceUrl('https://rag.internal')).toBe(true);
     expect(isAllowedRagServiceUrl('https://public.example')).toBe(false);
     expect(isAllowedRagServiceUrl('http://rag.internal/v1')).toBe(false);
   });
 
-  it('strips the storage slash from index, ask, and crop wire prefixes', async () => {
-    const requests: Array<{ path: string; body: Record<string, unknown>; authorization?: string }> = [];
-    const server = createServer(async (request, response) => {
+  it('authenticates config and sends only PDF or opaque-index answer payloads', async () => {
+    const requests: Array<{
+      path: string;
+      body: Record<string, unknown>;
+      authorization?: string;
+      contentLength?: string;
+    }> = [];
+    const { client, server } = await startServer(async (request, response) => {
       const body = await bodyText(request);
       requests.push({
         path: request.url ?? '',
         body: body ? (JSON.parse(body) as Record<string, unknown>) : {},
-        authorization: request.headers.authorization as string | undefined,
+        authorization: request.headers.authorization,
+        contentLength: request.headers['content-length'],
       });
-      if (request.url === '/v1/index') {
-        response.setHeader('Content-Type', 'application/x-ndjson');
+      response.setHeader('Content-Type', 'application/json');
+      if (request.url === '/v1/config') {
+        response.end(JSON.stringify({ fingerprint: 'worker-v1' }));
+      } else if ('pdf_base64' in requests.at(-1)!.body) {
         response.end(
-          `${JSON.stringify({ status: 'ready', stage: 'ready', page: 1, total_pages: 1, error: null })}\n`,
+          JSON.stringify({
+            answer: 'First answer',
+            citations: [{ page: 2 }],
+            index: '{"version":1}',
+          }),
         );
-      } else if (request.url === '/v1/ask') {
-        response.setHeader('Content-Type', 'application/json');
-        response.end(JSON.stringify({ answer: 'Answer', citations: [] }));
       } else {
-        response.setHeader('Content-Type', 'image/png');
-        response.end(Buffer.from([137, 80, 78, 71]));
+        response.end(
+          JSON.stringify({ answer: 'Follow-up', citations: [{ page: 3 }] }),
+        );
       }
     });
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const address = server.address() as AddressInfo;
-    const config = {
-      get: (key: string) =>
-        ({
-          RAG_API_URL: `http://127.0.0.1:${address.port}`,
-          RAG_SERVICE_TOKEN: 'local-test-token',
-        })[key],
-    };
-    const client = new RagClient(config as never);
-    const storedPrefix = 'rag/owner/hash/fingerprint/document-id/';
 
     try {
-      await client.index(storedPrefix, 10, AbortSignal.timeout(2000), async () => {});
-      await client.ask(storedPrefix, 'Question');
-      await client.crop(storedPrefix, 'chunk-1');
+      await expect(client.fingerprint()).resolves.toBe('worker-v1');
+      await expect(
+        client.answer({ question: 'First question', pdf: Buffer.from('%PDF-') }),
+      ).resolves.toMatchObject({ index: '{"version":1}', citations: [{ page: 2 }] });
+      await expect(
+        client.answer({ question: 'Follow-up', index: 'opaque-index' }),
+      ).resolves.toMatchObject({ answer: 'Follow-up', citations: [{ page: 3 }] });
 
-      expect(requests.map(({ path }) => path)).toEqual(['/v1/index', '/v1/ask', '/v1/crop']);
-      expect(requests.map(({ authorization }) => authorization)).toEqual([
-        'Bearer local-test-token',
-        'Bearer local-test-token',
-        'Bearer local-test-token',
+      expect(requests.map(({ path }) => path)).toEqual([
+        '/v1/config',
+        '/v1/answer',
+        '/v1/answer',
       ]);
-      expect(requests.map(({ body }) => body.object_prefix)).toEqual([
-        storedPrefix.slice(0, -1),
-        storedPrefix.slice(0, -1),
-        storedPrefix.slice(0, -1),
-      ]);
-      expect(requests.every(({ body }) => !String(body.object_prefix).endsWith('/'))).toBe(true);
-    } finally {
-      await new Promise<void>((resolve, reject) =>
-        server.close((error) => (error ? reject(error) : resolve())),
+      expect(requests.map(({ authorization }) => authorization)).toEqual(
+        Array(3).fill('Bearer local-test-token'),
       );
+      expect(requests[1]?.body).toEqual({
+        question: 'First question',
+        pdf_base64: Buffer.from('%PDF-').toString('base64'),
+      });
+      expect(requests[2]?.body).toEqual({ question: 'Follow-up', index: 'opaque-index' });
+      expect(requests[1]?.contentLength).toBeDefined();
+      expect(requests.every(({ body }) => !('object_prefix' in body))).toBe(true);
+    } finally {
+      await stopServer(server);
+    }
+  });
+
+  it('maps only safe worker status signals and rejects malformed citations', async () => {
+    const { client, server } = await startServer(async (request, response) => {
+      const body = JSON.parse(await bodyText(request)) as { question: string };
+      response.setHeader('Content-Type', 'application/json');
+      if (body.question === 'busy') response.statusCode = 429;
+      else if (body.question === 'too-many-pages') response.statusCode = 413;
+      else if (body.question === 'stale-index') response.statusCode = 409;
+      else {
+        response.end(JSON.stringify({ answer: 'Answer', citations: [{ page: 1 }, { page: 1 }] }));
+        return;
+      }
+      response.end('private provider error detail');
+    });
+
+    try {
+      await expect(client.answer({ question: 'busy', index: 'index' })).rejects.toBeInstanceOf(
+        RagBusyError,
+      );
+      await expect(
+        client.answer({ question: 'too-many-pages', pdf: Buffer.from('%PDF-') }),
+      ).rejects.toBeInstanceOf(RagPageLimitError);
+      await expect(
+        client.answer({ question: 'stale-index', index: 'index' }),
+      ).rejects.toBeInstanceOf(RagStaleIndexError);
+      await expect(
+        client.answer({ question: 'invalid', index: 'index' }),
+      ).rejects.toBeInstanceOf(RagUnavailableError);
+    } finally {
+      await stopServer(server);
+    }
+  });
+
+  it('allows bounded indexes despite JSON escaping and rejects oversized inputs', async () => {
+    let requests = 0;
+    const { client, server } = await startServer(async (_request, response) => {
+      requests += 1;
+      response.end('{}');
+    });
+
+    try {
+      await expect(
+        client.answer({ question: 'too-large', pdf: Buffer.alloc(5 * 1024 * 1024 + 1) }),
+      ).rejects.toBeInstanceOf(RagUnavailableError);
+      await expect(
+        client.answer({ question: 'too-large', index: 'x'.repeat(MAX_RAG_INDEX_BYTES + 1) }),
+      ).rejects.toBeInstanceOf(RagUnavailableError);
+      expect(requests).toBe(0);
+    } finally {
+      await stopServer(server);
+    }
+  });
+
+  it('bounds serialized request transport for a full-size opaque index', async () => {
+    let contentLength = 0;
+    const { client, server } = await startServer(async (request, response) => {
+      contentLength = Number(request.headers['content-length']);
+      await bodyText(request);
+      response.statusCode = 409;
+      response.end();
+    });
+
+    try {
+      await expect(
+        client.answer({ question: 'question', index: '\\\\'.repeat(MAX_RAG_INDEX_BYTES / 2) }),
+      ).rejects.toBeInstanceOf(RagStaleIndexError);
+      expect(contentLength).toBeGreaterThan(9 * 1024 * 1024);
+      expect(contentLength).toBeLessThanOrEqual(MAX_RAG_INDEX_BYTES * 2 + 128 * 1024);
+    } finally {
+      await stopServer(server);
     }
   });
 });

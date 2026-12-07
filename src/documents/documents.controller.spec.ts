@@ -9,9 +9,8 @@ function setup() {
       enabled: false,
       maxUploadBytes: 5 * 1024 * 1024,
       maxPages: 10,
-      ttlHours: 24,
     }),
-    upload: vi.fn().mockResolvedValue({ id: 'document-1' }),
+    upload: vi.fn().mockResolvedValue({ id: 'file-1', name: 'synthetic.pdf' }),
   };
   const auth = { user: vi.fn().mockResolvedValue({ id: 'owner-1' }) };
   const controller = new DocumentsController(documents as never, auth as never);
@@ -36,47 +35,42 @@ describe('DocumentsController', () => {
       enabled: false,
       maxUploadBytes: 5 * 1024 * 1024,
       maxPages: 10,
-      ttlHours: 24,
     });
 
     expect(auth.user).toHaveBeenCalledWith('session');
     expect(documents.publicConfig).toHaveBeenCalledOnce();
-    expect(setHeader).toHaveBeenCalledWith(
-      'Cache-Control',
-      'private, no-store',
-    );
+    expect(setHeader).toHaveBeenCalledWith('Cache-Control', 'private, no-store');
   });
 
   it('requires explicit string consent after authentication', async () => {
     const { auth, controller, documents, req, res } = setup();
 
-    await expect(
-      controller.upload(req, res, pdf, undefined),
-    ).rejects.toBeInstanceOf(BadRequestException);
-    await expect(
-      controller.upload(req, res, pdf, 'false'),
-    ).rejects.toBeInstanceOf(BadRequestException);
-    await expect(
-      controller.upload(req, res, pdf, true as never),
-    ).rejects.toBeInstanceOf(BadRequestException);
+    await expect(controller.upload(req, res, pdf, undefined)).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    await expect(controller.upload(req, res, pdf, 'false')).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    await expect(controller.upload(req, res, pdf, true as never)).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
     expect(auth.user).toHaveBeenCalledTimes(3);
     expect(documents.upload).not.toHaveBeenCalled();
 
-    await expect(
-      controller.upload(req, res, pdf, 'true', 'upload-1'),
-    ).resolves.toEqual({
-      id: 'document-1',
+    await expect(controller.upload(req, res, pdf, 'true')).resolves.toEqual({
+      id: 'file-1',
+      name: 'synthetic.pdf',
     });
-    expect(documents.upload).toHaveBeenCalledWith('owner-1', pdf, 'upload-1');
+    expect(documents.upload).toHaveBeenCalledWith('owner-1', pdf, 'true');
   });
 
   it('keeps unauthenticated upload requests unauthorized before consent validation', async () => {
     const { auth, controller, documents, req, res } = setup();
     auth.user.mockRejectedValue(new UnauthorizedException());
 
-    await expect(
-      controller.upload(req, res, pdf, undefined),
-    ).rejects.toBeInstanceOf(UnauthorizedException);
+    await expect(controller.upload(req, res, pdf, undefined)).rejects.toBeInstanceOf(
+      UnauthorizedException,
+    );
     expect(documents.upload).not.toHaveBeenCalled();
   });
 });

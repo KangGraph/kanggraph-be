@@ -19,10 +19,11 @@ export class ChatsService {
   async vote(owner:string,chatId:string,messageId:string,vote:'up'|'down'){if(!await this.repository.findOwned(owner,chatId))throw new NotFoundException('Chat not found');if(!await this.repository.upsertVote(owner,chatId,messageId,vote==='up'?1:-1))throw new NotFoundException('Message not found');}
   async share(owner:string,id:string){const token=randomBytes(18).toString('base64url');if(!await this.repository.createShare(owner,id,token))throw new NotFoundException('Chat not found');return token;}
   async shared(token:string){const chat=await this.repository.findShared(token);if(!chat)throw new NotFoundException('Chat not found');return {chat,messages:await this.repository.messages(chat.id)};}
-  async stream(chatId:string,owner:string,messages:UIMessage[],modelId:string,ragDocumentId?:string):Promise<Response>{
+  async stream(chatId:string,owner:string,messages:UIMessage[],modelId:string,ragDocumentId?:string,acceptProcessing?:boolean):Promise<Response>{
     if(!await this.repository.findOwned(owner,chatId))throw new NotFoundException('Chat not found');
+    if(ragDocumentId&&acceptProcessing!==true)throw new BadRequestException('Explicit consent is required to process this PDF');
     const catalog=await this.models.list();if(!catalog.models.some(m=>m.id===modelId))throw new BadRequestException('Unsupported model');
-    if(ragDocumentId)return this.streamWithDocument(chatId,owner,messages,modelId,ragDocumentId);
+    if(ragDocumentId)return this.streamWithDocument(chatId,owner,messages,modelId,ragDocumentId,acceptProcessing===true);
     await this.repository.setModel(owner,chatId,modelId);const latest=messages.at(-1);
     const existingMessages=await this.repository.messages(chatId);
     if(existingMessages.length===0&&latest?.role==='user'){
@@ -41,11 +42,11 @@ export class ChatsService {
     return result.toUIMessageStreamResponse({originalMessages:messages,onFinish:({responseMessage})=>this.repository.saveMessage(chatId,'assistant',responseMessage.parts)});
   }
 
-  private async streamWithDocument(chatId:string,owner:string,messages:UIMessage[],modelId:string,documentId:string):Promise<Response>{
+  private async streamWithDocument(chatId:string,owner:string,messages:UIMessage[],modelId:string,documentId:string,acceptProcessing:boolean):Promise<Response>{
     const latest=messages.at(-1);
     const question=latest?.parts.filter((part):part is typeof part & {text:string}=>part.type==='text'&&'text' in part&&typeof part.text==='string').map(part=>part.text).join(' ').trim();
     if(!latest||latest.role!=='user'||!question)throw new BadRequestException('A document question must include text');
-    const result=await this.documents.ask(owner,documentId,question);
+    const result=await this.documents.ask(owner,documentId,question,acceptProcessing);
     await this.repository.setModel(owner,chatId,modelId);
     if((await this.repository.messages(chatId)).length===0)await this.repository.setGeneratedTitle(owner,chatId,question.slice(0,80));
     await this.repository.saveMessage(chatId,latest.role,latest.parts);
@@ -54,7 +55,7 @@ export class ChatsService {
       execute({writer}){
         writer.write({type:'start'});
         for(const citation of result.citations){
-          writer.write({type:'source-url',sourceId:`${documentId}:${citation.chunkId}`,url:`/api/v1/documents/${documentId}/citations/${encodeURIComponent(citation.chunkId)}/crop`,title:`Page ${citation.page}`});
+          writer.write({type:'source-url',sourceId:`${documentId}:page:${citation.page}`,url:`/api/v1/files/${documentId}#page=${citation.page}`,title:`Page ${citation.page}`});
         }
         writer.write({type:'text-start',id:'rag-answer'});
         writer.write({type:'text-delta',id:'rag-answer',delta:result.answer});

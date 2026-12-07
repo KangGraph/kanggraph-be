@@ -57,13 +57,18 @@ describe('streamSchema', () => {
     ).toBe(true);
   });
 
-  it('accepts only an optional UUID document id', () => {
+  it('requires an explicit processing consent for a valid document id', () => {
+    const rag = {
+      ...base,
+      ragDocumentId: '12345678-1234-4234-8234-123456789abc',
+    };
+    expect(streamSchema.safeParse(rag).success).toBe(false);
     expect(
-      streamSchema.safeParse({
-        ...base,
-        ragDocumentId: '12345678-1234-4234-8234-123456789abc',
-      }).success,
+      streamSchema.safeParse({ ...rag, acceptProcessing: true }).success,
     ).toBe(true);
+    expect(
+      streamSchema.safeParse({ ...rag, acceptProcessing: false }).success,
+    ).toBe(false);
     expect(streamSchema.safeParse({ ...base, ragDocumentId: 'not-a-uuid' }).success).toBe(false);
     expect(streamSchema.safeParse(base).success).toBe(true);
   });

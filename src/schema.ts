@@ -66,6 +66,7 @@ export const files = pgTable('files', {
   path: text('path').notNull(),
 });
 
+// Retain the legacy schema so future migrations do not drop existing RAG data.
 const activeDocumentStatuses = "'uploading','queued','indexing','ready'";
 export const ragDocuments = pgTable('rag_documents', {
   id: uuid('id').defaultRandom().primaryKey(),
