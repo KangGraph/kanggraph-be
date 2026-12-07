@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MAX_RAG_INDEX_BYTES } from '../files/files.service.js';
 import {
   isAllowedRagServiceUrl,
@@ -38,12 +38,38 @@ async function stopServer(server: Server) {
   );
 }
 
+afterEach(() => vi.unstubAllEnvs());
+
 describe('RagClient', () => {
   it('allows only a private worker host or local development endpoint', () => {
     expect(isAllowedRagServiceUrl('http://rag.internal')).toBe(true);
     expect(isAllowedRagServiceUrl('https://rag.internal')).toBe(true);
     expect(isAllowedRagServiceUrl('https://public.example')).toBe(false);
     expect(isAllowedRagServiceUrl('http://rag.internal/v1')).toBe(false);
+  });
+
+  it('allows Flycast in production without relaxing private URL checks', () => {
+    vi.stubEnv('NODE_ENV', 'production');
+
+    expect(
+      isAllowedRagServiceUrl('http://kanggraph-rag-worker-private.flycast'),
+    ).toBe(true);
+    expect(isAllowedRagServiceUrl('http://rag.internal')).toBe(true);
+    expect(isAllowedRagServiceUrl('https://rag.internal')).toBe(true);
+
+    for (const url of [
+      'https://public.example',
+      'http://localhost:3001',
+      'http://127.0.0.1:3001',
+      'http://user:password@rag-worker.flycast',
+      'http://rag-worker.flycast/v1',
+      'http://rag-worker.flycast/?token=value',
+      'http://rag-worker.flycast/#fragment',
+      'https://rag-worker.flycast.attacker.example',
+      'ftp://rag-worker.flycast',
+    ]) {
+      expect(isAllowedRagServiceUrl(url), url).toBe(false);
+    }
   });
 
   it('authenticates config and sends only PDF or opaque-index answer payloads', async () => {
