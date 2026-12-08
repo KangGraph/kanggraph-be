@@ -72,4 +72,14 @@ describe('streamSchema', () => {
     expect(streamSchema.safeParse({ ...base, ragDocumentId: 'not-a-uuid' }).success).toBe(false);
     expect(streamSchema.safeParse(base).success).toBe(true);
   });
+
+  it('accepts bounded multiple document IDs and rejects duplicates or ambiguous selections', () => {
+    const first = '12345678-1234-4234-8234-123456789abc';
+    const second = '22345678-1234-4234-8234-123456789abc';
+    expect(streamSchema.safeParse({ ...base, ragDocumentIds: [first, second], acceptProcessing: true }).success).toBe(true);
+    expect(streamSchema.safeParse({ ...base, ragDocumentIds: [first, first], acceptProcessing: true }).success).toBe(false);
+    expect(streamSchema.safeParse({ ...base, ragDocumentId: first, ragDocumentIds: [second], acceptProcessing: true }).success).toBe(false);
+    expect(streamSchema.safeParse({ ...base, ragDocumentIds: [first] }).success).toBe(false);
+    expect(streamSchema.safeParse({ ...base, ragDocumentIds: Array.from({ length: 9 }, (_, index) => `${index}2345678-1234-4234-8234-123456789abc`), acceptProcessing: true }).success).toBe(false);
+  });
 });

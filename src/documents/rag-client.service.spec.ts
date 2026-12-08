@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MAX_RAG_INDEX_BYTES } from '../files/files.service.js';
 import {
@@ -9,6 +10,8 @@ import {
   RagPageLimitError,
   RagStaleIndexError,
   RagUnavailableError,
+  RagWorkerDocumentExpiredError,
+  RagWorkerDocumentMissingError,
 } from './rag-client.service.js';
 
 async function bodyText(request: IncomingMessage) {
@@ -161,6 +164,100 @@ describe('RagClient', () => {
       await expect(
         client.answer({ question: 'invalid', index: 'index' }),
       ).rejects.toBeInstanceOf(RagUnavailableError);
+    } finally {
+      await stopServer(server);
+    }
+  });
+
+  it('uses the pinned authenticated index and NDJSON ask contract with grounded citations', async () => {
+    const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const pdf = Buffer.from('%PDF-1.4\\nSynthetic page\\n%%EOF');
+    const documentId = createHash('sha256').update(pdf).digest('hex');
+    const calls: Array<{ path: string; body: Record<string, unknown>; authorization?: string }> = [];
+    const { client, server } = await startServer(async (request, response) => {
+      const body = JSON.parse(await bodyText(request)) as Record<string, unknown>;
+      calls.push({ path: request.url ?? '', body, authorization: request.headers.authorization });
+      if (request.url === '/v1/index') {
+        response.setHeader('Content-Type', 'application/json');
+        response.end(JSON.stringify({ strategy: 'kg', owner_id: ownerId, document_id: documentId, pages: 1, indexed: true, cached: false }));
+        return;
+      }
+      response.setHeader('Content-Type', 'application/x-ndjson');
+      response.end(`${JSON.stringify({ type: 'answer', data: { strategy: 'kg', document_ids: [documentId], answer: 'Grounded synthetic answer.', citations: [{ document_id: documentId, page: 1, chunk_id: `${documentId.slice(0, 12)}-p1-0`, asset_id: null }] } })}\n`);
+    });
+
+    try {
+      await expect(client.indexPrivateDocument({ ownerId, documentId, pdf })).resolves.toEqual({ pages: 1, cached: false });
+      await expect(client.askPrivateDocuments({ ownerId, documentIds: [documentId], question: 'What is stated?' })).resolves.toEqual({
+        answer: 'Grounded synthetic answer.',
+        citations: [{ documentId, page: 1, chunkId: `${documentId.slice(0, 12)}-p1-0` }],
+      });
+      expect(calls.map(({ path }) => path)).toEqual(['/v1/index', '/v1/ask']);
+      expect(calls.every(({ authorization }) => authorization === 'Bearer local-test-token')).toBe(true);
+      expect(calls[0]?.body).toEqual({ owner_id: ownerId, document_id: documentId, strategy: 'kg', pdf_base64: pdf.toString('base64') });
+      expect(calls[1]?.body).toEqual({ owner_id: ownerId, document_ids: [documentId], strategy: 'kg', question: 'What is stated?' });
+    } finally {
+      await stopServer(server);
+    }
+  });
+
+  it('validates private worker error JSON and typed midstream NDJSON errors', async () => {
+    const documentId = 'a'.repeat(64);
+    let mode = 'missing';
+    const { client, server } = await startServer(async (_request, response) => {
+      if (mode === 'missing') {
+        response.statusCode = 404;
+        response.setHeader('Content-Type', 'application/json');
+        response.end(JSON.stringify({ error: { code: 'document_not_found', message: 'Document artifacts were not found' } }));
+      } else if (mode === 'expired') {
+        response.statusCode = 410;
+        response.setHeader('Content-Type', 'application/json');
+        response.end(JSON.stringify({ error: { code: 'document_expired', message: 'Expired' } }));
+      } else if (mode === 'invalid-error') {
+        response.statusCode = 404;
+        response.setHeader('Content-Type', 'application/json');
+        response.end(JSON.stringify({ error: { code: 'document_not_found', message: 'Expired', extra: 'unexpected' } }));
+      } else {
+        response.setHeader('Content-Type', 'application/x-ndjson');
+        response.end(`${JSON.stringify({ type: 'answer', data: { strategy: 'kg', document_ids: [documentId], answer: 'Grounded answer.', citations: [{ document_id: documentId, page: 1, chunk_id: `${documentId.slice(0, 12)}-p1-0` }] } })}\n${JSON.stringify({ type: 'error', error: { code: 'stream_failed', message: 'Stream failed' } })}\n`);
+      }
+    });
+    const input = { ownerId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', documentIds: [documentId], question: 'Question' };
+
+    try {
+      await expect(client.askPrivateDocuments(input)).rejects.toBeInstanceOf(RagWorkerDocumentMissingError);
+      mode = 'expired';
+      await expect(client.askPrivateDocuments(input)).rejects.toBeInstanceOf(RagWorkerDocumentExpiredError);
+      mode = 'invalid-error';
+      await expect(client.askPrivateDocuments(input)).rejects.toBeInstanceOf(RagUnavailableError);
+      mode = 'midstream';
+      await expect(client.askPrivateDocuments(input)).rejects.toBeInstanceOf(RagUnavailableError);
+    } finally {
+      await stopServer(server);
+    }
+  });
+
+  it('rejects mismatched worker identity, malformed citations, and oversized asks', async () => {
+    let requests = 0;
+    const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const documentId = 'a'.repeat(64);
+    const { client, server } = await startServer(async (request, response) => {
+      requests += 1;
+      await bodyText(request);
+      if (request.url === '/v1/index') {
+        response.setHeader('Content-Type', 'application/json');
+        response.end(JSON.stringify({ strategy: 'kg', owner_id: ownerId, document_id: 'b'.repeat(64), pages: 1, indexed: true, cached: false }));
+      } else {
+        response.setHeader('Content-Type', 'application/x-ndjson');
+        response.end(`${JSON.stringify({ type: 'answer', data: { strategy: 'kg', document_ids: [documentId], answer: 'Answer.', citations: [{ document_id: documentId, page: 2, chunk_id: `${documentId.slice(0, 12)}-p1-0` }] } })}\n`);
+      }
+    });
+
+    try {
+      await expect(client.indexPrivateDocument({ ownerId, documentId, pdf: Buffer.from('%PDF-') })).rejects.toBeInstanceOf(RagUnavailableError);
+      await expect(client.askPrivateDocuments({ ownerId, documentIds: [documentId], question: 'Question' })).rejects.toBeInstanceOf(RagUnavailableError);
+      await expect(client.askPrivateDocuments({ ownerId, documentIds: [documentId], question: 'x'.repeat(4001) })).rejects.toBeInstanceOf(RagUnavailableError);
+      expect(requests).toBe(2);
     } finally {
       await stopServer(server);
     }

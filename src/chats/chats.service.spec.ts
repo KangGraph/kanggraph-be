@@ -40,6 +40,9 @@ function setup(existingMessages: unknown[] = []) {
     ask: vi
       .fn()
       .mockResolvedValue({ answer: 'From the document.', citations: [] }),
+    askMany: vi
+      .fn()
+      .mockResolvedValue({ answer: 'From both documents.', citations: [] }),
   };
   const service = new ChatsService(
     repository as never,
@@ -172,6 +175,20 @@ describe('ChatsService', () => {
         }),
       ]),
     );
+  });
+
+  it('streams citations from multiple authorized backend document IDs', async () => {
+    const { documents, service } = setup();
+    documents.askMany.mockResolvedValue({
+      answer: 'Grounded in both sources.',
+      citations: [{ documentId: 'd2', page: 4 }],
+    });
+    const response = await service.stream(
+      'c1', 'u1', [userMessage('Compare them')], 'm1', undefined, true, ['d1', 'd2'],
+    );
+    const stream = await response.text();
+    expect(documents.askMany).toHaveBeenCalledWith('u1', ['d1', 'd2'], 'Compare them', true);
+    expect(stream).toContain('/api/v1/files/d2#page=4');
   });
 
   it('does not invoke the RAG worker or save a message when document access fails', async () => {

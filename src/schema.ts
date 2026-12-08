@@ -66,7 +66,7 @@ export const files = pgTable('files', {
   path: text('path').notNull(),
 });
 
-// Retain the legacy schema so future migrations do not drop existing RAG data.
+// Keep managed worker rows distinct from legacy RAG records and attachments.
 const activeDocumentStatuses = "'uploading','queued','indexing','ready'";
 export const ragDocuments = pgTable('rag_documents', {
   id: uuid('id').defaultRandom().primaryKey(),
@@ -77,6 +77,7 @@ export const ragDocuments = pgTable('rag_documents', {
   objectPrefix: text('object_prefix').notNull(),
   status: text('status').notNull(),
   stage: text('stage').notNull(),
+  managedBy: text('managed_by').notNull().default('legacy'),
   page: integer('page'),
   totalPages: integer('total_pages'),
   error: text('error'),
@@ -90,13 +91,17 @@ export const ragDocuments = pgTable('rag_documents', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
-  check('rag_documents_status_check', sql`${table.status} IN ('uploading','queued','indexing','ready','failed','deleting')`),
+  check('rag_documents_status_check', sql`${table.status} IN ('uploading','queued','indexing','ready','failed','deleting','expired')`),
+  check('rag_documents_managed_by_check', sql`${table.managedBy} IN ('legacy','private_worker')`),
   check('rag_documents_page_check', sql`(${table.page} IS NULL OR ${table.page} > 0) AND (${table.totalPages} IS NULL OR ${table.totalPages} > 0)`),
   check('rag_documents_attempts_check', sql`${table.attempts} >= 0`),
-  uniqueIndex('rag_documents_object_prefix_unique').on(table.objectPrefix),
+  index('rag_documents_managed_content_idx').on(table.managedBy, table.userId, table.contentSha256),
+  uniqueIndex('rag_documents_object_prefix_unique')
+    .on(table.objectPrefix)
+    .where(sql`${table.managedBy} = 'legacy'`),
   uniqueIndex('rag_documents_active_content_unique')
     .on(table.userId, table.contentSha256, table.fingerprint)
-    .where(sql`${table.status} IN (${sql.raw(activeDocumentStatuses)})`),
+    .where(sql`${table.managedBy} = 'legacy' AND ${table.status} IN (${sql.raw(activeDocumentStatuses)})`),
   uniqueIndex('rag_documents_active_idempotency_unique')
     .on(table.userId, table.idempotencyKey)
     .where(sql`${table.idempotencyKey} IS NOT NULL AND ${table.status} IN (${sql.raw(activeDocumentStatuses)})`),

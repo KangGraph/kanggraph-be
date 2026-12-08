@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { FILES_BUCKET } from '../files/files.service.js';
 
 const optionalEnvironmentString = z.preprocess(
   (value) =>
@@ -37,6 +38,50 @@ export function validateEnvironment(env: Record<string, unknown>) {
       AWS_ACCESS_KEY_ID: optionalEnvironmentString,
       AWS_SECRET_ACCESS_KEY: optionalEnvironmentString,
       AWS_REGION: optionalEnvironmentString,
+      RAG_ARTIFACT_SWEEP_ENABLED: z
+        .enum(['true', 'false'])
+        .default('false')
+        .transform((value) => value === 'true'),
+      RAG_ARTIFACT_S3_ENDPOINT_URL: optionalEnvironmentString,
+      RAG_ARTIFACT_S3_BUCKET: optionalEnvironmentString,
+      RAG_ARTIFACT_S3_ACCESS_KEY_ID: optionalEnvironmentString,
+      RAG_ARTIFACT_S3_SECRET_ACCESS_KEY: optionalEnvironmentString,
+      RAG_ARTIFACT_S3_REGION: optionalEnvironmentString,
+    })
+    .superRefine((settings, context) => {
+      if (!settings.RAG_ARTIFACT_SWEEP_ENABLED) return;
+      const required = [
+        'RAG_ARTIFACT_S3_ENDPOINT_URL',
+        'RAG_ARTIFACT_S3_BUCKET',
+        'RAG_ARTIFACT_S3_ACCESS_KEY_ID',
+        'RAG_ARTIFACT_S3_SECRET_ACCESS_KEY',
+        'RAG_ARTIFACT_S3_REGION',
+      ] as const;
+      for (const key of required) {
+        if (!settings[key]) {
+          context.addIssue({ code: 'custom', path: [key], message: 'Required when artifact cleanup is enabled' });
+        }
+      }
+      const bucket = settings.RAG_ARTIFACT_S3_BUCKET;
+      if (bucket && (bucket === FILES_BUCKET || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket))) {
+        context.addIssue({ code: 'custom', path: ['RAG_ARTIFACT_S3_BUCKET'], message: 'A dedicated artifact bucket is required' });
+      }
+      const endpoint = settings.RAG_ARTIFACT_S3_ENDPOINT_URL;
+      if (endpoint) {
+        try {
+          const parsed = new URL(endpoint);
+          const localEndpoint = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
+          if (
+            !['http:', 'https:'].includes(parsed.protocol) ||
+            (parsed.protocol === 'http:' && (!localEndpoint || env.NODE_ENV === 'production')) ||
+            parsed.username || parsed.password || parsed.search || parsed.hash
+          ) {
+            throw new Error('invalid endpoint');
+          }
+        } catch {
+          context.addIssue({ code: 'custom', path: ['RAG_ARTIFACT_S3_ENDPOINT_URL'], message: 'Worker artifact endpoint is invalid' });
+        }
+      }
     })
     .parse(env);
 }

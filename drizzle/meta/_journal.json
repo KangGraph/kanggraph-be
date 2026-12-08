@@ -29,6 +29,13 @@
       "when": 1796579606254,
       "tag": "0003_document_rag",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796758964954,
+      "tag": "0004_private_worker_artifacts",
+      "breakpoints": true
     }
   ]
 }

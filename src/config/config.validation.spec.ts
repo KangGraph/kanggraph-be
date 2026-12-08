@@ -21,6 +21,7 @@ describe('validateEnvironment', () => {
       RAG_MAX_UPLOAD_BYTES: 5 * 1024 * 1024,
       RAG_MAX_PAGES: 10,
       RAG_INDEX_TIMEOUT_MS: 4 * 60 * 1000,
+      RAG_ARTIFACT_SWEEP_ENABLED: false,
     });
     expect(validateEnvironment(required).RAG_API_URL).toBeUndefined();
     expect(validateEnvironment(required).RAG_SERVICE_TOKEN).toBeUndefined();
@@ -50,6 +51,22 @@ describe('validateEnvironment', () => {
       RAG_SERVICE_TOKEN: 'local-test-token',
       RAG_MAX_PAGES: 10,
     });
+  });
+
+  it('requires isolated explicit artifact storage before enabling cleanup', () => {
+    expect(() => validateEnvironment({ ...required, RAG_ARTIFACT_SWEEP_ENABLED: 'true' })).toThrow();
+    const isolated = {
+      ...required,
+      RAG_ARTIFACT_SWEEP_ENABLED: 'true',
+      RAG_ARTIFACT_S3_ENDPOINT_URL: 'http://127.0.0.1:9000',
+      RAG_ARTIFACT_S3_BUCKET: 'private-worker-artifacts',
+      RAG_ARTIFACT_S3_ACCESS_KEY_ID: 'synthetic-key',
+      RAG_ARTIFACT_S3_SECRET_ACCESS_KEY: 'synthetic-secret',
+      RAG_ARTIFACT_S3_REGION: 'local-1',
+    };
+    expect(validateEnvironment(isolated)).toMatchObject({ RAG_ARTIFACT_SWEEP_ENABLED: true });
+    expect(() => validateEnvironment({ ...isolated, RAG_ARTIFACT_S3_BUCKET: 'kanggraph-files' })).toThrow();
+    expect(() => validateEnvironment({ ...isolated, NODE_ENV: 'production' })).toThrow();
   });
 
   it('treats empty RAG settings as unconfigured and rejects unsafe limits', () => {
