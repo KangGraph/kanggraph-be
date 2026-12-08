@@ -10,7 +10,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 
 export const FILES_BUCKET = 'kanggraph-files';
@@ -53,9 +53,40 @@ export class FilesService {
     @Inject(S3Client) private readonly storage: S3Client,
   ) {}
 
-  async upload(owner: string, file: UploadedFile) {
-    if (!file || !allowed.has(file.mimetype) || file.size > 5 * 1024 * 1024) {
+  upload(owner: string, file: UploadedFile) {
+    return this.persistUpload(owner, file);
+  }
+
+  uploadRagDocument(
+    owner: string,
+    file: UploadedFile,
+    metadata: { contentSha256: string; expiresAt: Date },
+  ) {
+    return this.persistUpload(owner, file, metadata);
+  }
+
+  private async persistUpload(
+    owner: string,
+    file: UploadedFile,
+    metadata?: { contentSha256: string; expiresAt: Date },
+  ) {
+    if (
+      !file ||
+      !allowed.has(file.mimetype) ||
+      !Buffer.isBuffer(file.buffer) ||
+      file.size > 5 * 1024 * 1024 ||
+      file.buffer.byteLength > 5 * 1024 * 1024
+    ) {
       throw new BadRequestException('Unsupported file or size');
+    }
+    if (
+      metadata &&
+      (!/^[0-9a-f]{64}$/.test(metadata.contentSha256) ||
+        createHash('sha256').update(file.buffer).digest('hex') !== metadata.contentSha256 ||
+        !Number.isFinite(metadata.expiresAt.getTime()) ||
+        metadata.expiresAt <= new Date())
+    ) {
+      throw new BadRequestException('Document registration is invalid');
     }
 
     const id = randomUUID();
@@ -69,10 +100,39 @@ export class FilesService {
     );
 
     try {
-      await this.db.query(
-        'INSERT INTO files(id,user_id,filename,mime_type,size,path) VALUES($1,$2,$3,$4,$5,$6)',
-        [id, owner, file.originalname, file.mimetype, file.size, id],
-      );
+      if (metadata) {
+        const client = await this.db.connect();
+        try {
+          await client.query('BEGIN');
+          const prefixKey = `private-worker:${owner}:${metadata.contentSha256}`;
+          await client.query(
+            'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+            [prefixKey],
+          );
+          await client.query(
+            'INSERT INTO files(id,user_id,filename,mime_type,size,path) VALUES($1,$2,$3,$4,$5,$6)',
+            [id, owner, file.originalname, file.mimetype, file.size, id],
+          );
+          await client.query(
+            `INSERT INTO rag_documents(
+               id, user_id, name, content_sha256, fingerprint, object_prefix,
+               status, stage, expires_at, managed_by
+             ) VALUES($1,$2,$3,$4,'private-worker-kg-v1',$5,'queued','awaiting_first_question',$6,'private_worker')`,
+            [id, owner, file.originalname, metadata.contentSha256, `docs/${owner}/${metadata.contentSha256}/`, metadata.expiresAt],
+          );
+          await client.query('COMMIT');
+        } catch (error) {
+          await client.query('ROLLBACK').catch(() => undefined);
+          throw error;
+        } finally {
+          client.release();
+        }
+      } else {
+        await this.db.query(
+          'INSERT INTO files(id,user_id,filename,mime_type,size,path) VALUES($1,$2,$3,$4,$5,$6)',
+          [id, owner, file.originalname, file.mimetype, file.size, id],
+        );
+      }
     } catch (error) {
       await this.storage
         .send(new DeleteObjectCommand({ Bucket: bucket, Key: id }))

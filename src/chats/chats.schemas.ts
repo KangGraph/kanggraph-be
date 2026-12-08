@@ -16,8 +16,17 @@ export const streamSchema = z.object({
   messages: z.array(z.object({ id: z.string().min(1).max(128), role: z.enum(['user','assistant']), parts: z.array(messagePartSchema).max(100) }).passthrough()).min(1).max(100),
   modelId: z.string().min(1).max(128),
   ragDocumentId: z.uuid().optional(),
+  ragDocumentIds: z.array(z.uuid()).min(1).max(8).optional().superRefine((ids, context) => {
+    if (ids && new Set(ids).size !== ids.length) {
+      context.addIssue({ code: 'custom', message: 'Duplicate document identifiers' });
+    }
+  }),
   acceptProcessing: z.boolean().optional(),
 }).refine(({ messages }) => messages.at(-1)?.role === 'user', 'Latest message must be from the user').refine(
-  ({ ragDocumentId, acceptProcessing }) => !ragDocumentId || acceptProcessing === true,
+  ({ ragDocumentId, ragDocumentIds }) => !(ragDocumentId && ragDocumentIds),
+  'Choose one document selection field',
+).refine(
+  ({ ragDocumentId, ragDocumentIds, acceptProcessing }) =>
+    (!ragDocumentId && !ragDocumentIds) || acceptProcessing === true,
   'Explicit consent is required to process this PDF',
 );
