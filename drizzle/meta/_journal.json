@@ -43,6 +43,13 @@
       "when": 1797401325909,
       "tag": "0005_pdf_indexing_lifecycle",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797403431256,
+      "tag": "0006_document_chat",
+      "breakpoints": true
     }
   ]
 }

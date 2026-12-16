@@ -11,6 +11,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ChatsService } from './chats.service.js';
+import type { DocumentAskEvent, DocumentAskStream } from '../documents/documents.service.js';
 
 vi.mock('ai', async (importOriginal) => {
   const actual = await importOriginal<typeof import('ai')>();
@@ -24,7 +25,26 @@ vi.mock('ai', async (importOriginal) => {
   };
 });
 
-function setup(existingMessages: unknown[] = []) {
+const firstDocumentId = '12345678-1234-4234-8234-123456789abc';
+const secondDocumentId = '22345678-1234-4234-8234-123456789abc';
+const firstChunkId = '123456789abc-p3-0';
+const secondChunkId = '223456789abc-p4-0';
+
+function sessionFor(events: AsyncIterable<DocumentAskEvent> | DocumentAskEvent[]): {
+  session: DocumentAskStream;
+  close: ReturnType<typeof vi.fn>;
+} {
+  const iterable =
+    Symbol.asyncIterator in events
+      ? events
+      : (async function* () {
+          for (const event of events) yield event;
+        })();
+  const close = vi.fn().mockResolvedValue(undefined);
+  return { session: { events: iterable, close }, close };
+}
+
+function setup(existingMessages: unknown[] = [], events?: DocumentAskEvent[]) {
   const repository = {
     findOwned: vi.fn().mockResolvedValue({ id: 'c1', title: 'New chat' }),
     messages: vi.fn().mockResolvedValue(existingMessages),
@@ -36,13 +56,20 @@ function setup(existingMessages: unknown[] = []) {
     list: vi.fn().mockResolvedValue({ models: [{ id: 'm1' }] }),
     provider: vi.fn().mockReturnValue({}),
   };
+  const defaultEvents: DocumentAskEvent[] = events ?? [
+    { type: 'retrieval', sources: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }] },
+    { type: 'delta', text: 'The contract says 30 days.' },
+    {
+      type: 'answer',
+      answer: {
+        answer: 'The contract says 30 days.',
+        citations: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }],
+      },
+    },
+  ];
+  const defaultSession = sessionFor(defaultEvents).session;
   const documents = {
-    ask: vi
-      .fn()
-      .mockResolvedValue({ answer: 'From the document.', citations: [] }),
-    askMany: vi
-      .fn()
-      .mockResolvedValue({ answer: 'From both documents.', citations: [] }),
+    openAskMany: vi.fn(async () => defaultSession),
   };
   const service = new ChatsService(
     repository as never,
@@ -50,11 +77,18 @@ function setup(existingMessages: unknown[] = []) {
     {} as never,
     documents as never,
   );
-  return { repository, documents, service };
+  return { repository, models, documents, service };
 }
 
 const userMessage = (text: string) =>
   ({ id: 'm1', role: 'user', parts: [{ type: 'text', text }] }) as UIMessage;
+
+function sseChunks(body: string): Array<Record<string, unknown>> {
+  return body
+    .split('\n')
+    .filter((line) => line.startsWith('data: ') && line !== 'data: [DONE]')
+    .map((line) => JSON.parse(line.slice(6)) as Record<string, unknown>);
+}
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -118,7 +152,7 @@ describe('ChatsService', () => {
 
     await service.stream('c1', 'u1', [userMessage('Normal chat')], 'm1');
 
-    expect(documents.ask).not.toHaveBeenCalled();
+    expect(documents.openAskMany).not.toHaveBeenCalled();
     expect(streamText).toHaveBeenCalledTimes(1);
   });
 
@@ -128,38 +162,50 @@ describe('ChatsService', () => {
     await expect(
       service.stream('c1', 'u1', [userMessage('Question')], 'm1', 'd1'),
     ).rejects.toBeInstanceOf(BadRequestException);
-    expect(documents.ask).not.toHaveBeenCalled();
+    expect(documents.openAskMany).not.toHaveBeenCalled();
   });
 
-  it('streams document answers and exact PDF page links through AI SDK SSE', async () => {
+  it('streams retrieval, deltas and persisted crop citations without duplicating the terminal answer', async () => {
     const { documents, repository, service } = setup();
-    documents.ask.mockResolvedValue({
-      answer: 'The contract says 30 days.',
-      citations: [{ page: 3 }],
-    });
 
     const response = await service.stream(
       'c1',
       'u1',
       [userMessage('What is the contract term?')],
       'm1',
-      'd1',
+      firstDocumentId,
       true,
     );
     const contentType = response.headers.get('content-type');
     const stream = await response.text();
+    const chunks = sseChunks(stream);
 
-    expect(documents.ask).toHaveBeenCalledWith(
+    expect(documents.openAskMany).toHaveBeenCalledWith(
       'u1',
-      'd1',
+      [firstDocumentId],
       'What is the contract term?',
       true,
+      'kg',
     );
     expect(streamText).not.toHaveBeenCalled();
     expect(contentType).toContain('text/event-stream');
-    expect(stream).toContain('source-url');
-    expect(stream).toContain('/api/v1/files/d1#page=3');
-    expect(stream).toContain('Page 3');
+    const retrievalIndex = chunks.findIndex((chunk) => chunk.type === 'data-retrieval');
+    const firstTextIndex = chunks.findIndex((chunk) => chunk.type === 'text-delta');
+    expect(retrievalIndex).toBeGreaterThanOrEqual(0);
+    expect(firstTextIndex).toBeGreaterThan(retrievalIndex);
+    expect(chunks[retrievalIndex]).toMatchObject({
+      type: 'data-retrieval',
+      transient: true,
+      data: { sources: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }] },
+    });
+    const deltas = chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.delta);
+    expect(deltas.join('')).toBe('The contract says 30 days.');
+    expect(chunks.filter((chunk) => chunk.type === 'error')).toHaveLength(0);
+    expect(JSON.stringify(chunks)).not.toMatch(/[0-9a-f]{64}/);
+    expect(chunks[retrievalIndex]).toMatchObject({
+      data: { sources: [{ documentId: firstDocumentId }] },
+    });
+
     expect(repository.saveMessage).toHaveBeenNthCalledWith(1, 'c1', 'user', [
       { type: 'text', text: 'What is the contract term?' },
     ]);
@@ -168,7 +214,11 @@ describe('ChatsService', () => {
       'c1',
       'assistant',
       expect.arrayContaining([
-        expect.objectContaining({ type: 'source-url', title: 'Page 3' }),
+        expect.objectContaining({
+          type: 'source-url',
+          title: 'Page 3',
+          url: `/api/v1/documents/${firstDocumentId}/crop?page=3&chunkId=${encodeURIComponent(firstChunkId)}`,
+        }),
         expect.objectContaining({
           type: 'text',
           text: 'The contract says 30 days.',
@@ -177,23 +227,240 @@ describe('ChatsService', () => {
     );
   });
 
-  it('streams citations from multiple authorized backend document IDs', async () => {
-    const { documents, service } = setup();
-    documents.askMany.mockResolvedValue({
-      answer: 'Grounded in both sources.',
-      citations: [{ documentId: 'd2', page: 4 }],
-    });
+  it('streams citations from multiple authorized backend document IDs with the requested strategy', async () => {
+    const { documents, service } = setup([], [
+      {
+        type: 'retrieval',
+        sources: [{ documentId: secondDocumentId, page: 4, chunkId: secondChunkId }],
+      },
+      { type: 'delta', text: 'Grounded in both sources.' },
+      {
+        type: 'answer',
+        answer: {
+          answer: 'Grounded in both sources.',
+          citations: [{ documentId: secondDocumentId, page: 4, chunkId: secondChunkId }],
+        },
+      },
+    ]);
     const response = await service.stream(
-      'c1', 'u1', [userMessage('Compare them')], 'm1', undefined, true, ['d1', 'd2'],
+      'c1',
+      'u1',
+      [userMessage('Compare them')],
+      'm1',
+      undefined,
+      true,
+      [firstDocumentId, secondDocumentId],
+      'vector',
     );
     const stream = await response.text();
-    expect(documents.askMany).toHaveBeenCalledWith('u1', ['d1', 'd2'], 'Compare them', true);
-    expect(stream).toContain('/api/v1/files/d2#page=4');
+
+    expect(documents.openAskMany).toHaveBeenCalledWith(
+      'u1',
+      [firstDocumentId, secondDocumentId],
+      'Compare them',
+      true,
+      'vector',
+    );
+    expect(stream).toContain(
+      `/api/v1/documents/${secondDocumentId}/crop?page=4&chunkId=${encodeURIComponent(secondChunkId)}`,
+    );
+    expect(stream).toContain('Page 4');
+  });
+
+  it('supports legacy terminal-only responses and emits retrieval sources before text', async () => {
+    const { documents, repository, service } = setup([], [
+      {
+        type: 'answer',
+        answer: {
+          answer: 'Legacy answer.',
+          citations: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }],
+        },
+      },
+    ]);
+    const response = await service.stream(
+      'c1',
+      'u1',
+      [userMessage('Question')],
+      'm1',
+      firstDocumentId,
+      true,
+    );
+    expect(response.headers.get('cache-control')).toContain('no-transform');
+    const chunks = sseChunks(await response.text());
+
+    expect(documents.openAskMany).toHaveBeenCalledWith('u1', [firstDocumentId], 'Question', true, 'kg');
+    const retrievalIndex = chunks.findIndex((chunk) => chunk.type === 'data-retrieval');
+    const textIndex = chunks.findIndex((chunk) => chunk.type === 'text-delta');
+    expect(retrievalIndex).toBeGreaterThanOrEqual(0);
+    expect(textIndex).toBeGreaterThan(retrievalIndex);
+    expect(chunks[retrievalIndex]).toMatchObject({
+      transient: true,
+      data: { sources: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }] },
+    });
+    expect(
+      chunks
+        .filter((chunk) => chunk.type === 'text-delta')
+        .map((chunk) => chunk.delta)
+        .join(''),
+    ).toBe('Legacy answer.');
+    expect(repository.saveMessage).toHaveBeenLastCalledWith(
+      'c1',
+      'assistant',
+      expect.arrayContaining([expect.objectContaining({ text: 'Legacy answer.' })]),
+    );
+  });
+
+  it('forwards retrieval and deltas before the worker terminal event arrives', async () => {
+    let releaseDelta!: () => void;
+    let releaseTerminal!: () => void;
+    const deltaGate = new Promise<void>((resolve) => {
+      releaseDelta = resolve;
+    });
+    const terminalGate = new Promise<void>((resolve) => {
+      releaseTerminal = resolve;
+    });
+    const events: AsyncIterable<DocumentAskEvent> = (async function* () {
+      yield {
+        type: 'retrieval',
+        sources: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }],
+      };
+      await deltaGate;
+      yield { type: 'delta', text: 'Hello ' };
+      await terminalGate;
+      yield { type: 'delta', text: 'world' };
+      yield {
+        type: 'answer',
+        answer: {
+          answer: 'Hello world',
+          citations: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }],
+        },
+      };
+    })();
+    const { repository } = setup([], []);
+    const { session, close } = sessionFor(events);
+    const documents = { openAskMany: vi.fn().mockResolvedValue(session) };
+    const controlled = new ChatsService(
+      repository as never,
+      { list: vi.fn().mockResolvedValue({ models: [{ id: 'm1' }] }), provider: vi.fn() } as never,
+      {} as never,
+      documents as never,
+    );
+    const response = await controlled.stream(
+      'c1',
+      'u1',
+      [userMessage('Stream it')],
+      'm1',
+      firstDocumentId,
+      true,
+    );
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let text = '';
+    const readUntil = async (needle: string) => {
+      for (let attempt = 0; attempt < 20 && !text.includes(needle); attempt += 1) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value) text += decoder.decode(value, { stream: true });
+      }
+      expect(text).toContain(needle);
+    };
+
+    await readUntil('data-retrieval');
+    expect(text).not.toContain('text-delta');
+    releaseDelta();
+    await readUntil('Hello ');
+    expect(text).not.toContain('Page 3');
+    releaseTerminal();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    const chunks = sseChunks(text);
+    expect(chunks.filter((chunk) => chunk.type === 'data-retrieval')).toHaveLength(1);
+    const deltas = chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.delta);
+    expect(deltas.join('')).toBe('Hello world');
+    expect(deltas).not.toContain('Hello world');
+    expect(close).toHaveBeenCalled();
+    expect(repository.saveMessage).toHaveBeenLastCalledWith(
+      'c1',
+      'assistant',
+      expect.arrayContaining([expect.objectContaining({ type: 'text', text: 'Hello world' })]),
+    );
+  });
+
+  it('emits a safe error chunk and skips assistant persistence when the worker stream fails mid-answer', async () => {
+    const events: AsyncIterable<DocumentAskEvent> = (async function* () {
+      yield {
+        type: 'retrieval',
+        sources: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }],
+      };
+      yield { type: 'delta', text: 'Partial answer' };
+      throw new Error('secret worker detail');
+    })();
+    const { repository } = setup([], []);
+    const { session, close } = sessionFor(events);
+    const documents = { openAskMany: vi.fn().mockResolvedValue(session) };
+    const controlled = new ChatsService(
+      repository as never,
+      { list: vi.fn().mockResolvedValue({ models: [{ id: 'm1' }] }), provider: vi.fn() } as never,
+      {} as never,
+      documents as never,
+    );
+    const response = await controlled.stream(
+      'c1',
+      'u1',
+      [userMessage('Fail')],
+      'm1',
+      firstDocumentId,
+      true,
+    );
+    const stream = await response.text();
+    const chunks = sseChunks(stream);
+
+    expect(chunks.some((chunk) => chunk.type === 'error')).toBe(true);
+    expect(stream).toContain('Could not answer this document question.');
+    expect(stream).not.toContain('secret worker detail');
+    expect(close).toHaveBeenCalled();
+    expect(repository.saveMessage).toHaveBeenCalledTimes(1);
+    expect(repository.saveMessage).toHaveBeenCalledWith('c1', 'user', [
+      { type: 'text', text: 'Fail' },
+    ]);
+  });
+
+  it('errors without duplicating a mismatched terminal answer', async () => {
+    const { repository, service } = setup([], [
+      {
+        type: 'retrieval',
+        sources: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }],
+      },
+      { type: 'delta', text: 'Streamed text' },
+      {
+        type: 'answer',
+        answer: {
+          answer: 'Different authoritative text',
+          citations: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }],
+        },
+      },
+    ]);
+    const response = await service.stream(
+      'c1',
+      'u1',
+      [userMessage('Question')],
+      'm1',
+      firstDocumentId,
+      true,
+    );
+    const stream = await response.text();
+    expect(stream).toContain('Could not answer this document question.');
+    expect(stream).not.toContain('Different authoritative text');
+    expect(repository.saveMessage).toHaveBeenCalledTimes(1);
   });
 
   it('does not invoke the RAG worker or save a message when document access fails', async () => {
     const { documents, repository, service } = setup();
-    documents.ask.mockRejectedValue(
+    documents.openAskMany.mockRejectedValueOnce(
       new NotFoundException('Document not found'),
     );
 
@@ -214,7 +481,7 @@ describe('ChatsService', () => {
 
   it('does not fall back to generic chat when an explicit RAG query is disabled', async () => {
     const { documents, repository, service } = setup();
-    documents.ask.mockRejectedValue(
+    documents.openAskMany.mockRejectedValueOnce(
       new ServiceUnavailableException('Document RAG is unavailable'),
     );
 
@@ -224,6 +491,15 @@ describe('ChatsService', () => {
 
     expect(streamText).not.toHaveBeenCalled();
     expect(repository.saveMessage).not.toHaveBeenCalled();
+  });
+
+  it('rejects an unsupported strategy before opening a document ask', async () => {
+    const { documents, service } = setup();
+
+    await expect(
+      service.stream('c1', 'u1', [userMessage('Question')], 'm1', firstDocumentId, true, undefined, 'hybrid' as never),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(documents.openAskMany).not.toHaveBeenCalled();
   });
 
   it('returns not found when a vote references no message', async () => {

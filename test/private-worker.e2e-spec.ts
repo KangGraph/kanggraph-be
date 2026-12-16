@@ -58,13 +58,43 @@ async function waitForDocument(
 ) {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     const response = await agent.get('/api/v1/documents').expect(200);
-    const document = (response.body as Array<{ id: string; status: string }>).find(
-      (item) => item.id === id,
-    );
+    const document = (response.body as Array<{
+      id: string;
+      status: string;
+      readyStrategies: string[];
+      processedPages: number | null;
+      totalPages: number | null;
+      errorCode: string | null;
+    }>).find((item) => item.id === id);
     if (document?.status === status) return document;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error(`Document ${id} did not reach ${status}`);
+}
+
+async function uploadPdf(agent: Agent, pdf = syntheticPdf, filename = 'synthetic.pdf') {
+  const response = await agent.post('/api/v1/documents')
+    .attach('file', pdf, { filename, contentType: 'application/pdf' })
+    .field('acceptProcessing', 'true')
+    .expect(201);
+  return response.body as {
+    id: string;
+    name: string;
+    status: string;
+    readyStrategies: string[];
+    expiresAt: string;
+    stage: string | null;
+    processedPages: number | null;
+    totalPages: number | null;
+    errorCode: string | null;
+  };
+}
+
+function uiStreamChunks(body: string): Array<Record<string, any>> {
+  return body
+    .split('\n')
+    .filter((line) => line.startsWith('data: ') && line !== 'data: [DONE]')
+    .map((line) => JSON.parse(line.slice(6)) as Record<string, any>);
 }
 
 suite('Private worker backend integration', () => {
@@ -81,6 +111,8 @@ suite('Private worker backend integration', () => {
   let otherChatId: string;
   let workerRequests: Array<{ path: string; body: Record<string, unknown>; authorization?: string }>;
   let originalEnvironment: Record<string, string | undefined>;
+  let vectorAvailable = true;
+  let legacyAskResponse = false;
   const storedFiles = new Map<string, Buffer>();
 
   beforeAll(async () => {
@@ -147,9 +179,20 @@ suite('Private worker backend integration', () => {
           response.end(JSON.stringify({ error: { code: 'document_id_mismatch', message: 'Document ID did not match' } }));
           return;
         }
+        const strategy = requestBody.strategy;
+        if (strategy !== 'kg' && strategy !== 'vector') {
+          response.writeHead(422, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({ error: { code: 'unsupported_strategy', message: 'Unsupported strategy' } }));
+          return;
+        }
+        if (strategy === 'vector' && !vectorAvailable) {
+          response.writeHead(501, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({ error: { code: 'strategy_unavailable', message: 'Vector retrieval is unavailable' } }));
+          return;
+        }
         response.writeHead(200, { 'Content-Type': 'application/json' });
         response.end(JSON.stringify({
-          strategy: 'kg',
+          strategy,
           owner_id: requestBody.owner_id,
           document_id: documentId,
           pages: 1,
@@ -165,20 +208,46 @@ suite('Private worker backend integration', () => {
       }
       if (path === '/v1/ask') {
         const documentIds = requestBody.document_ids as string[];
+        const strategy = requestBody.strategy === 'vector' ? 'vector' : 'kg';
+        const answer = 'Synthetic evidence says the answer is 42.';
+        const citations = documentIds.map((documentId) => ({
+          document_id: documentId,
+          page: 1,
+          chunk_id: `${documentId.slice(0, 12)}-p1-0`,
+        }));
         response.writeHead(200, { 'Content-Type': 'application/x-ndjson' });
+        if (requestBody.stream === true && !legacyAskResponse) {
+          response.write(`${JSON.stringify({ type: 'retrieval', data: { sources: citations } })}\n`);
+          response.write(`${JSON.stringify({ type: 'delta', data: { text: 'Synthetic evidence ' } })}\n`);
+          response.write(`${JSON.stringify({ type: 'delta', data: { text: 'says the answer is 42.' } })}\n`);
+        }
         response.end(`${JSON.stringify({
           type: 'answer',
           data: {
-            strategy: 'kg',
+            strategy,
             document_ids: documentIds,
-            answer: 'Synthetic evidence says the answer is 42.',
-            citations: documentIds.map((documentId) => ({
-              document_id: documentId,
-              page: 1,
-              chunk_id: `${documentId.slice(0, 12)}-p1-0`,
-            })),
+            answer,
+            citations,
           },
         })}\n`);
+        return;
+      }
+      if (path === '/v1/crop') {
+        const documentId = requestBody.document_id;
+        const page = requestBody.page;
+        const chunkId = requestBody.chunk_id;
+        if (
+          page !== 1 ||
+          typeof documentId !== 'string' ||
+          typeof chunkId !== 'string' ||
+          !chunkId.startsWith(`${documentId.slice(0, 12)}-p1-`)
+        ) {
+          response.writeHead(404, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({ error: { code: 'document_not_found', message: 'Crop not found' } }));
+          return;
+        }
+        response.writeHead(200, { 'Content-Type': 'image/png' });
+        response.end(Buffer.from('synthetic-crop-png'));
         return;
       }
       response.writeHead(404, { 'Content-Type': 'application/json' });
@@ -287,30 +356,21 @@ suite('Private worker backend integration', () => {
     }
   }, 60_000);
 
-  it('authenticates document lifecycle, indexes on upload, asks only ready data, deduplicates, and cleans sources and prefixes', async () => {
-    const uploadRagPdf = async (agent: Agent) => {
-      const response = await agent.post('/api/v1/documents')
-        .attach('file', syntheticPdf, { filename: 'synthetic.pdf', contentType: 'application/pdf' })
-        .field('acceptProcessing', 'true')
-        .expect(201);
-      return response.body as {
-        id: string;
-        name: string;
-        status: string;
-        expiresAt: string;
-        stage: string | null;
-        processedPages: number | null;
-        totalPages: number | null;
-        errorCode: string | null;
-      };
-    };
-    const stream = (agent: Agent, chatId: string, documentIds: string[], consent = true) =>
-      agent.post(`/api/v1/chats/${chatId}/stream`).send({
-        messages: [{ id: randomUUID(), role: 'user', parts: [{ type: 'text', text: 'What does the synthetic source say?' }] }],
-        modelId: 'synthetic-model',
-        ragDocumentIds: documentIds,
-        ...(consent ? { acceptProcessing: true } : {}),
-      });
+  it('authenticates document lifecycle, indexes KG and vector, streams asks with crops, deduplicates, and cleans sources and prefixes', async () => {
+    const uploadRagPdf = (agent: Agent) => uploadPdf(agent);
+    const stream = (
+      agent: Agent,
+      chatId: string,
+      documentIds: string[],
+      consent = true,
+      ragStrategy?: 'kg' | 'vector',
+    ) => agent.post(`/api/v1/chats/${chatId}/stream`).send({
+      messages: [{ id: randomUUID(), role: 'user', parts: [{ type: 'text', text: 'What does the synthetic source say?' }] }],
+      modelId: 'synthetic-model',
+      ragDocumentIds: documentIds,
+      ...(ragStrategy ? { ragStrategy } : {}),
+      ...(consent ? { acceptProcessing: true } : {}),
+    });
 
     await expect(owner.get('/api/v1/documents/config').expect(200)).resolves.toMatchObject({
       body: {
@@ -330,6 +390,7 @@ suite('Private worker backend integration', () => {
     expect(uploaded).toMatchObject({
       name: 'synthetic.pdf',
       status: expect.stringMatching(/^(queued|indexing|ready)$/),
+      readyStrategies: expect.any(Array),
       expiresAt: expect.any(String),
       errorCode: null,
     });
@@ -339,20 +400,30 @@ suite('Private worker backend integration', () => {
       'id',
       'name',
       'processedPages',
+      'readyStrategies',
       'stage',
       'status',
       'totalPages',
     ]);
     const ready = await waitForDocument(owner, uploaded.id, 'ready');
-    expect(ready).toMatchObject({ totalPages: 1, processedPages: 1, errorCode: null });
-
-    const indexRequests = workerRequests.filter(({ path }) => path === '/v1/index');
-    expect(indexRequests.at(-1)?.body).toMatchObject({
-      owner_id: ownerUserId,
-      document_id: digest,
-      strategy: 'kg',
-      max_pages: 10,
+    expect(ready).toMatchObject({
+      totalPages: 1,
+      processedPages: 1,
+      errorCode: null,
+      readyStrategies: ['kg', 'vector'],
     });
+
+    const indexRequests = workerRequests.filter(
+      ({ path, body }) => path === '/v1/index' && body.document_id === digest,
+    );
+    expect(indexRequests.map(({ body }) => body.strategy)).toEqual(['kg', 'vector']);
+    for (const request of indexRequests) {
+      expect(request.body).toMatchObject({
+        owner_id: ownerUserId,
+        document_id: digest,
+        max_pages: 10,
+      });
+    }
 
     const beforeDeniedReads = workerRequests.filter(({ path }) => path === '/v1/ask').length;
     await stream(owner, ownerChatId, [uploaded.id], false).expect(400);
@@ -363,9 +434,75 @@ suite('Private worker backend integration', () => {
     await stream(owner, ownerChatId, [ordinary.body.attachment.id]).expect(404);
     expect(workerRequests.filter(({ path }) => path === '/v1/ask')).toHaveLength(beforeDeniedReads);
 
+    const chunkId = `${digest.slice(0, 12)}-p1-0`;
+    const cropPath = `/api/v1/documents/${uploaded.id}/crop?page=1&chunkId=${encodeURIComponent(chunkId)}`;
     const answer = await stream(owner, ownerChatId, [uploaded.id]).expect(200);
-    expect(answer.text).toContain('Synthetic evidence says the answer is 42.');
-    expect(answer.text).toContain(`/api/v1/files/${uploaded.id}#page=1`);
+    const answerChunks = uiStreamChunks(answer.text);
+    expect(answerChunks.filter((chunk) => chunk.type === 'error')).toHaveLength(0);
+    const retrievalIndex = answerChunks.findIndex((chunk) => chunk.type === 'data-retrieval');
+    const textIndex = answerChunks.findIndex((chunk) => chunk.type === 'text-delta');
+    expect(retrievalIndex).toBeGreaterThanOrEqual(0);
+    expect(textIndex).toBeGreaterThan(retrievalIndex);
+    expect(answerChunks[retrievalIndex]).toMatchObject({
+      transient: true,
+      data: { sources: [{ documentId: uploaded.id, page: 1, chunkId }] },
+    });
+    expect(
+      answerChunks
+        .filter((chunk) => chunk.type === 'text-delta')
+        .map((chunk) => chunk.delta)
+        .join(''),
+    ).toBe('Synthetic evidence says the answer is 42.');
+    expect(answer.text).not.toContain(digest);
+    expect(answer.text).toContain(cropPath);
+    expect(answer.text).toContain('"title":"Page 1"');
+    expect(workerRequests.filter(({ path }) => path === '/v1/ask').at(-1)?.body).toMatchObject({
+      owner_id: ownerUserId,
+      document_ids: [digest],
+      strategy: 'kg',
+      question: 'What does the synthetic source say?',
+      stream: true,
+    });
+    const chat = await owner.get(`/api/v1/chats/${ownerChatId}`).expect(200);
+    const assistant = [...(chat.body.messages as Array<{ role: string; parts: unknown[] }>)]
+      .reverse()
+      .find((message) => message.role === 'assistant');
+    expect(assistant?.parts).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'source-url', title: 'Page 1', url: cropPath }),
+      expect.objectContaining({ type: 'text', text: 'Synthetic evidence says the answer is 42.' }),
+    ]));
+
+    const vectorAnswer = await stream(owner, ownerChatId, [uploaded.id], true, 'vector').expect(200);
+    expect(
+      uiStreamChunks(vectorAnswer.text)
+        .filter((chunk) => chunk.type === 'text-delta')
+        .map((chunk) => chunk.delta)
+        .join(''),
+    ).toBe('Synthetic evidence says the answer is 42.');
+    expect(workerRequests.filter(({ path }) => path === '/v1/ask').at(-1)?.body).toMatchObject({
+      owner_id: ownerUserId,
+      document_ids: [digest],
+      strategy: 'vector',
+      stream: true,
+    });
+
+    const cropResponse = await owner.get(cropPath).expect(200);
+    expect(cropResponse.headers['content-type']).toContain('image/png');
+    expect(cropResponse.headers['cache-control']).toBe('private, no-store');
+    expect(Buffer.from(cropResponse.body)).toEqual(Buffer.from('synthetic-crop-png'));
+    const cropRequest = workerRequests.filter(({ path }) => path === '/v1/crop').at(-1);
+    expect(cropRequest?.body).toEqual({
+      owner_id: ownerUserId,
+      document_id: digest,
+      page: 1,
+      chunk_id: chunkId,
+    });
+    expect(Object.keys(cropRequest!.body).sort()).toEqual(['chunk_id', 'document_id', 'owner_id', 'page']);
+    await request(app.getHttpServer()).get(cropPath).expect(401);
+    await otherOwner.get(cropPath).expect(404);
+    await owner.get(`/api/v1/documents/${uploaded.id}/crop?page=0&chunkId=${encodeURIComponent(chunkId)}`).expect(400);
+    await owner.get(`/api/v1/documents/${uploaded.id}/crop?page=1&chunkId=bad`).expect(400);
+    expect(workerRequests.filter(({ path }) => path === '/v1/crop')).toHaveLength(1);
 
     const duplicate = await uploadRagPdf(owner);
     expect(duplicate.id).toBe(uploaded.id);
@@ -404,11 +541,17 @@ suite('Private worker backend integration', () => {
     expect(remainingKeys.has(`${neighborPrefix}keep.txt`)).toBe(true);
     await expect(artifactClient.send(new HeadObjectCommand({ Bucket: artifactBucket, Key: `${otherPrefix}source.pdf` }))).resolves.toBeDefined();
     await stream(owner, ownerChatId, [uploaded.id]).expect(410);
+    await owner.get(cropPath).expect(410);
 
     const beforeExpiryAsk = workerRequests.filter(({ path }) => path === '/v1/ask').length;
+    const beforeExpiryCrop = workerRequests.filter(({ path }) => path === '/v1/crop').length;
     await database.query('UPDATE rag_documents SET expires_at = now() - interval \'1 minute\' WHERE id = $1', [otherUploaded.id]);
     await stream(otherOwner, otherChatId, [otherUploaded.id]).expect(410);
+    await otherOwner
+      .get(`/api/v1/documents/${otherUploaded.id}/crop?page=1&chunkId=${encodeURIComponent(chunkId)}`)
+      .expect(410);
     expect(workerRequests.filter(({ path }) => path === '/v1/ask')).toHaveLength(beforeExpiryAsk);
+    expect(workerRequests.filter(({ path }) => path === '/v1/crop')).toHaveLength(beforeExpiryCrop);
     const sweeper = app.get(RagArtifactExpiryService);
     await expect(sweeper.sweepExpired()).resolves.toMatchObject({ completed: 1 });
     expect(storedFiles.has(otherUploaded.id)).toBe(false);
@@ -418,5 +561,70 @@ suite('Private worker backend integration', () => {
     expect(expiredRows.rows.map(({ status }) => status)).toEqual(['expired', 'expired']);
     const artifactService = app.get(RagWorkerArtifactsService);
     expect(artifactService.isEnabled()).toBe(true);
+  }, 60_000);
+
+  it('preserves KG when vector indexing is unavailable and supports legacy terminal-only asks', async () => {
+    const alternatePdf = Buffer.from('%PDF-1.4\nSynthetic alternate evidence says the answer is 7.\n%%EOF');
+    const alternateDigest = createHash('sha256').update(alternatePdf).digest('hex');
+    const ask = (documentIds: string[], ragStrategy?: 'kg' | 'vector') =>
+      owner.post(`/api/v1/chats/${ownerChatId}/stream`).send({
+        messages: [{ id: randomUUID(), role: 'user', parts: [{ type: 'text', text: 'What does the alternate source say?' }] }],
+        modelId: 'synthetic-model',
+        ragDocumentIds: documentIds,
+        ...(ragStrategy ? { ragStrategy } : {}),
+        acceptProcessing: true,
+      });
+    vectorAvailable = false;
+    let uploadedId: string | undefined;
+    try {
+      const uploaded = await uploadPdf(owner, alternatePdf, 'alternate.pdf');
+      uploadedId = uploaded.id;
+      const ready = await waitForDocument(owner, uploaded.id, 'ready');
+      expect(ready).toMatchObject({
+        status: 'ready',
+        totalPages: 1,
+        processedPages: 1,
+        errorCode: null,
+        readyStrategies: ['kg'],
+      });
+      expect(
+        workerRequests
+          .filter(({ path, body }) => path === '/v1/index' && body.document_id === alternateDigest)
+          .map(({ body }) => body.strategy),
+      ).toEqual(['kg', 'vector']);
+
+      const beforeDeniedAsk = workerRequests.filter(({ path }) => path === '/v1/ask').length;
+      await ask([uploaded.id], 'vector').expect(409);
+      expect(workerRequests.filter(({ path }) => path === '/v1/ask')).toHaveLength(beforeDeniedAsk);
+
+      const kgAnswer = await ask([uploaded.id], 'kg').expect(200);
+      expect(
+        uiStreamChunks(kgAnswer.text)
+          .filter((chunk) => chunk.type === 'text-delta')
+          .map((chunk) => chunk.delta)
+          .join(''),
+      ).toBe('Synthetic evidence says the answer is 42.');
+
+      legacyAskResponse = true;
+      const legacyAnswer = await ask([uploaded.id], 'kg').expect(200);
+      legacyAskResponse = false;
+      const legacyChunks = uiStreamChunks(legacyAnswer.text);
+      expect(legacyChunks.filter((chunk) => chunk.type === 'error')).toHaveLength(0);
+      expect(legacyChunks.filter((chunk) => chunk.type === 'data-retrieval')).toHaveLength(1);
+      expect(
+        legacyChunks
+          .filter((chunk) => chunk.type === 'text-delta')
+          .map((chunk) => chunk.delta)
+          .join(''),
+      ).toBe('Synthetic evidence says the answer is 42.');
+      expect(legacyAnswer.text).toContain(
+        `/api/v1/documents/${uploaded.id}/crop?page=1&chunkId=${encodeURIComponent(`${alternateDigest.slice(0, 12)}-p1-0`)}`,
+      );
+      expect(legacyAnswer.text).not.toContain(alternateDigest);
+    } finally {
+      vectorAvailable = true;
+      legacyAskResponse = false;
+      if (uploadedId) await owner.delete(`/api/v1/documents/${uploadedId}`).expect(204);
+    }
   }, 60_000);
 });

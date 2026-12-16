@@ -196,7 +196,7 @@ describe('RagClient', () => {
       expect(calls.map(({ path }) => path)).toEqual(['/v1/index', '/v1/ask']);
       expect(calls.every(({ authorization }) => authorization === 'Bearer local-test-token')).toBe(true);
       expect(calls[0]?.body).toEqual({ owner_id: ownerId, document_id: documentId, strategy: 'kg', pdf_base64: pdf.toString('base64') });
-      expect(calls[1]?.body).toEqual({ owner_id: ownerId, document_ids: [documentId], strategy: 'kg', question: 'What is stated?' });
+      expect(calls[1]?.body).toEqual({ owner_id: ownerId, document_ids: [documentId], strategy: 'kg', question: 'What is stated?', stream: true });
     } finally {
       await stopServer(server);
     }
@@ -362,6 +362,195 @@ describe('RagClient', () => {
       await expect(client.askPrivateDocuments({ ownerId, documentIds: [documentId], question: 'Question' })).rejects.toBeInstanceOf(RagUnavailableError);
       await expect(client.askPrivateDocuments({ ownerId, documentIds: [documentId], question: 'x'.repeat(4001) })).rejects.toBeInstanceOf(RagUnavailableError);
       expect(requests).toBe(2);
+    } finally {
+      await stopServer(server);
+    }
+  });
+
+  it('accepts an explicit vector strategy and rejects mismatched strategy responses', async () => {
+    const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const pdf = Buffer.from('%PDF-1.4\nSynthetic page\n%%EOF');
+    const documentId = createHash('sha256').update(pdf).digest('hex');
+    const bodies: Array<Record<string, unknown>> = [];
+    let responseStrategy: 'kg' | 'vector' = 'vector';
+    const { client, server } = await startServer(async (request, response) => {
+      const body = JSON.parse(await bodyText(request)) as Record<string, unknown>;
+      bodies.push(body);
+      response.setHeader('Content-Type', 'application/json');
+      response.end(JSON.stringify({ strategy: responseStrategy, owner_id: ownerId, document_id: documentId, pages: 1, indexed: true, cached: false }));
+    });
+
+    try {
+      await expect(client.indexPrivateDocument({ ownerId, documentId, pdf, strategy: 'vector' })).resolves.toEqual({ pages: 1, cached: false });
+      expect(bodies[0]).toEqual({ owner_id: ownerId, document_id: documentId, strategy: 'vector', pdf_base64: pdf.toString('base64') });
+      responseStrategy = 'kg';
+      await expect(client.indexPrivateDocument({ ownerId, documentId, pdf, strategy: 'vector' })).rejects.toBeInstanceOf(RagUnavailableError);
+      await expect(client.indexPrivateDocument({ ownerId, documentId, pdf, strategy: 'hybrid' as never })).rejects.toBeInstanceOf(RagUnavailableError);
+      expect(bodies).toHaveLength(2);
+    } finally {
+      await stopServer(server);
+    }
+  });
+
+  it('streams retrieval, deltas and terminal answers and keeps legacy terminal-only support', async () => {
+    const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const documentId = createHash('sha256').update('%PDF-1.4\nstream\n%%EOF').digest('hex');
+    const chunkId = `${documentId.slice(0, 12)}-p1-0`;
+    const citation = { document_id: documentId, page: 1, chunk_id: chunkId, asset_id: null };
+    const answer = { strategy: 'vector', document_ids: [documentId], answer: 'Grounded synthetic answer.', citations: [citation] };
+    let legacy = false;
+    const bodies: Array<Record<string, unknown>> = [];
+    const { client, server } = await startServer(async (request, response) => {
+      bodies.push(JSON.parse(await bodyText(request)) as Record<string, unknown>);
+      response.setHeader('Content-Type', 'application/x-ndjson');
+      if (legacy) {
+        response.end(`${JSON.stringify({ type: 'answer', data: answer })}\n`);
+        return;
+      }
+      response.write(`${JSON.stringify({ type: 'retrieval', data: { sources: [citation] } })}\n`);
+      const deltaLine = `${JSON.stringify({ type: 'delta', data: { text: 'Grounded ' } })}\n${JSON.stringify({ type: 'delta', data: { text: 'synthetic answer.' } })}\n`;
+      const bytes = Buffer.from(deltaLine, 'utf8');
+      response.write(bytes.subarray(0, 5));
+      response.write(bytes.subarray(5, 17));
+      response.write(bytes.subarray(17));
+      response.end(`${JSON.stringify({ type: 'answer', data: answer })}\n`);
+    });
+    const input = { ownerId, documentIds: [documentId], question: 'What is stated?', strategy: 'vector' as const };
+
+    try {
+      const events: string[] = [];
+      const result = await client.askPrivateDocuments(input, undefined, {
+        onRetrieval: (sources) => events.push(`retrieval:${sources[0]?.chunkId}`),
+        onDelta: (delta) => events.push(`delta:${delta}`),
+      });
+      expect(result).toEqual({
+        answer: 'Grounded synthetic answer.',
+        citations: [{ documentId, page: 1, chunkId }],
+      });
+      expect(events).toEqual(['retrieval:' + chunkId, 'delta:Grounded ', 'delta:synthetic answer.']);
+      expect(bodies[0]).toEqual({ owner_id: ownerId, document_ids: [documentId], strategy: 'vector', question: 'What is stated?', stream: true });
+
+      legacy = true;
+      const legacyEvents: string[] = [];
+      const legacyResult = await client.askPrivateDocuments(input, undefined, {
+        onRetrieval: () => legacyEvents.push('retrieval'),
+        onDelta: () => legacyEvents.push('delta'),
+      });
+      expect(legacyResult.answer).toBe('Grounded synthetic answer.');
+      expect(legacyEvents).toEqual([]);
+    } finally {
+      await stopServer(server);
+    }
+  });
+
+  it('lights up events before the terminal answer and rejects malformed stream order', async () => {
+    const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const documentId = createHash('sha256').update('%PDF-1.4\norder\n%%EOF').digest('hex');
+    const chunkId = `${documentId.slice(0, 12)}-p1-0`;
+    const citation = { document_id: documentId, page: 1, chunk_id: chunkId };
+    const answer = { strategy: 'kg', document_ids: [documentId], answer: 'Hello world', citations: [citation] };
+    let mode = 'stream';
+    let releaseSecondDelta!: () => void;
+    const secondDeltaGate = new Promise<void>((resolve) => { releaseSecondDelta = resolve; });
+    const { client, server } = await startServer(async (_request, response) => {
+      response.setHeader('Content-Type', 'application/x-ndjson');
+      if (mode === 'stream') {
+        response.write(`${JSON.stringify({ type: 'retrieval', data: { sources: [citation] } })}\n`);
+        response.write(`${JSON.stringify({ type: 'delta', data: { text: 'Hello ' } })}\n`);
+        await secondDeltaGate;
+        response.write(`${JSON.stringify({ type: 'delta', data: { text: 'world' } })}\n`);
+        response.end(`${JSON.stringify({ type: 'answer', data: answer })}\n`);
+      } else if (mode === 'delta-first') {
+        response.end(`${JSON.stringify({ type: 'delta', data: { text: 'Hello' } })}\n${JSON.stringify({ type: 'answer', data: answer })}\n`);
+      } else if (mode === 'after-terminal') {
+        response.end(`${JSON.stringify({ type: 'answer', data: answer })}\n${JSON.stringify({ type: 'error', error: { code: 'late', message: 'Late' } })}\n`);
+      } else if (mode === 'bad-strategy') {
+        response.end(`${JSON.stringify({ type: 'answer', data: { ...answer, strategy: 'vector' } })}\n`);
+      }
+    });
+    const input = { ownerId, documentIds: [documentId], question: 'Question' };
+
+    try {
+      const seen: string[] = [];
+      const resultPromise = client.askPrivateDocuments(input, undefined, {
+        onRetrieval: () => seen.push('retrieval'),
+        onDelta: (delta) => seen.push(`delta:${delta}`),
+      });
+      await vi.waitFor(() => expect(seen).toEqual(['retrieval', 'delta:Hello ']));
+      expect(seen).not.toContain('delta:world');
+      releaseSecondDelta();
+      await expect(resultPromise).resolves.toEqual({
+        answer: 'Hello world',
+        citations: [{ documentId, page: 1, chunkId }],
+      });
+      expect(seen).toEqual(['retrieval', 'delta:Hello ', 'delta:world']);
+
+      mode = 'delta-first';
+      await expect(client.askPrivateDocuments(input)).rejects.toBeInstanceOf(RagUnavailableError);
+      mode = 'after-terminal';
+      await expect(client.askPrivateDocuments(input)).rejects.toBeInstanceOf(RagUnavailableError);
+      mode = 'bad-strategy';
+      await expect(client.askPrivateDocuments(input)).rejects.toBeInstanceOf(RagUnavailableError);
+    } finally {
+      releaseSecondDelta();
+      await stopServer(server);
+    }
+  });
+
+  it('requests bounded PNG crops with auth and rejects invalid inputs or oversized responses', async () => {
+    const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const pdf = Buffer.from('%PDF-1.4\ncrop\n%%EOF');
+    const documentId = createHash('sha256').update(pdf).digest('hex');
+    const chunkId = `${documentId.slice(0, 12)}-p2-0`;
+    const png = Buffer.from('synthetic-png-bytes');
+    let calls = 0;
+    let mode = 'ok';
+    const bodies: Array<Record<string, unknown>> = [];
+    const { client, server } = await startServer(async (request, response) => {
+      calls += 1;
+      const body = JSON.parse(await bodyText(request)) as Record<string, unknown>;
+      bodies.push(body);
+      expect(request.headers.authorization).toBe('Bearer local-test-token');
+      if (mode === 'missing') {
+        response.statusCode = 404;
+        response.setHeader('Content-Type', 'application/json');
+        response.end(JSON.stringify({ error: { code: 'document_not_found', message: 'Missing' } }));
+        return;
+      }
+      if (mode === 'wrong-type') {
+        response.setHeader('Content-Type', 'application/json');
+        response.end('{}');
+        return;
+      }
+      if (mode === 'declared-large') {
+        response.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': String(4 * 1024 * 1024 + 1) });
+        response.end();
+        return;
+      }
+      response.setHeader('Content-Type', 'image/png');
+      response.end(png);
+    });
+
+    try {
+      await expect(client.cropPrivateDocument({ ownerId, documentId, page: 2, chunkId })).resolves.toEqual(png);
+      expect(bodies[0]).toEqual({ owner_id: ownerId, document_id: documentId, page: 2, chunk_id: chunkId });
+      for (const invalid of [
+        { ownerId: 'bad', documentId, page: 2, chunkId },
+        { ownerId, documentId, page: 0, chunkId },
+        { ownerId, documentId, page: 1, chunkId },
+        { ownerId, documentId, page: 11, chunkId: `${documentId.slice(0, 12)}-p11-0` },
+        { ownerId, documentId, page: 2, chunkId: `${documentId.slice(0, 12)}-p2-01` },
+        { ownerId, documentId, page: 2, chunkId: `${'b'.repeat(12)}-p2-0` },
+      ]) {
+        await expect(client.cropPrivateDocument(invalid)).rejects.toBeInstanceOf(RagUnavailableError);
+      }
+      expect(calls).toBe(1);
+      mode = 'missing';
+      await expect(client.cropPrivateDocument({ ownerId, documentId, page: 2, chunkId })).rejects.toBeInstanceOf(RagWorkerDocumentMissingError);
+      mode = 'wrong-type';
+      await expect(client.cropPrivateDocument({ ownerId, documentId, page: 2, chunkId })).rejects.toBeInstanceOf(RagUnavailableError);
+      mode = 'declared-large';
+      await expect(client.cropPrivateDocument({ ownerId, documentId, page: 2, chunkId })).rejects.toBeInstanceOf(RagUnavailableError);
     } finally {
       await stopServer(server);
     }

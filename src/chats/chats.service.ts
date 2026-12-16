@@ -6,7 +6,8 @@ import { ModelsService } from '../models/models.service.js';
 import { FilesService } from '../files/files.service.js';
 import { stepCountIs } from 'ai';
 import { weatherTool } from '../ai/weather.js';
-import { DocumentsService } from '../documents/documents.service.js';
+import { DocumentsService, type DocumentAnswer } from '../documents/documents.service.js';
+import type { RagStrategy } from '../documents/rag-client.service.js';
 
 @Injectable()
 export class ChatsService {
@@ -19,13 +20,13 @@ export class ChatsService {
   async vote(owner:string,chatId:string,messageId:string,vote:'up'|'down'){if(!await this.repository.findOwned(owner,chatId))throw new NotFoundException('Chat not found');if(!await this.repository.upsertVote(owner,chatId,messageId,vote==='up'?1:-1))throw new NotFoundException('Message not found');}
   async share(owner:string,id:string){const token=randomBytes(18).toString('base64url');if(!await this.repository.createShare(owner,id,token))throw new NotFoundException('Chat not found');return token;}
   async shared(token:string){const chat=await this.repository.findShared(token);if(!chat)throw new NotFoundException('Chat not found');return {chat,messages:await this.repository.messages(chat.id)};}
-  async stream(chatId:string,owner:string,messages:UIMessage[],modelId:string,ragDocumentId?:string,acceptProcessing?:boolean,ragDocumentIds?:string[]):Promise<Response>{
+  async stream(chatId:string,owner:string,messages:UIMessage[],modelId:string,ragDocumentId?:string,acceptProcessing?:boolean,ragDocumentIds?:string[],ragStrategy:RagStrategy='kg'):Promise<Response>{
     if(!await this.repository.findOwned(owner,chatId))throw new NotFoundException('Chat not found');
     if(ragDocumentId&&ragDocumentIds)throw new BadRequestException('Choose one document selection field');
     const documentIds=ragDocumentIds??(ragDocumentId?[ragDocumentId]:undefined);
     if(documentIds&&acceptProcessing!==true)throw new BadRequestException('Explicit consent is required to process this PDF');
     const catalog=await this.models.list();if(!catalog.models.some(m=>m.id===modelId))throw new BadRequestException('Unsupported model');
-    if(documentIds)return this.streamWithDocuments(chatId,owner,messages,modelId,documentIds,acceptProcessing===true);
+    if(documentIds)return this.streamWithDocuments(chatId,owner,messages,modelId,documentIds,acceptProcessing===true,ragStrategy);
     await this.repository.setModel(owner,chatId,modelId);const latest=messages.at(-1);
     const existingMessages=await this.repository.messages(chatId);
     if(existingMessages.length===0&&latest?.role==='user'){
@@ -44,32 +45,91 @@ export class ChatsService {
     return result.toUIMessageStreamResponse({originalMessages:messages,onFinish:({responseMessage})=>this.repository.saveMessage(chatId,'assistant',responseMessage.parts)});
   }
 
-  private async streamWithDocuments(chatId:string,owner:string,messages:UIMessage[],modelId:string,documentIds:string[],acceptProcessing:boolean):Promise<Response>{
+  private async streamWithDocuments(chatId:string,owner:string,messages:UIMessage[],modelId:string,documentIds:string[],acceptProcessing:boolean,ragStrategy:RagStrategy):Promise<Response>{
     const latest=messages.at(-1);
     const question=latest?.parts.filter((part):part is typeof part & {text:string}=>part.type==='text'&&'text' in part&&typeof part.text==='string').map(part=>part.text).join(' ').trim();
     if(!latest||latest.role!=='user'||!question)throw new BadRequestException('A document question must include text');
-    const result=documentIds.length===1
-      ?await this.documents.ask(owner,documentIds[0]!,question,acceptProcessing)
-      :await this.documents.askMany(owner,documentIds,question,acceptProcessing);
-    await this.repository.setModel(owner,chatId,modelId);
-    if((await this.repository.messages(chatId)).length===0)await this.repository.setGeneratedTitle(owner,chatId,question.slice(0,80));
-    await this.repository.saveMessage(chatId,latest.role,latest.parts);
+    if(ragStrategy!=='kg'&&ragStrategy!=='vector')throw new BadRequestException('Unsupported document retrieval strategy');
+    const session=await this.documents.openAskMany(owner,documentIds,question,acceptProcessing,ragStrategy);
+    try{
+      await this.repository.setModel(owner,chatId,modelId);
+      if((await this.repository.messages(chatId)).length===0)await this.repository.setGeneratedTitle(owner,chatId,question.slice(0,80));
+      await this.repository.saveMessage(chatId,latest.role,latest.parts);
+    }catch(error){await session.close();throw error;}
+    let completed=false;
+    let answer:DocumentAnswer|undefined;
     const stream=createUIMessageStream<UIMessage>({
       originalMessages:messages,
-      execute({writer}){
-        writer.write({type:'start'});
-        for(const citation of result.citations){
-          const sourceDocumentId=citation.documentId??documentIds[0]!;
-          writer.write({type:'source-url',sourceId:`${sourceDocumentId}:page:${citation.page}`,url:`/api/v1/files/${sourceDocumentId}#page=${citation.page}`,title:`Page ${citation.page}`});
+      execute:async({writer})=>{
+        let retrievalSent=false;
+        let textStarted=false;
+        let textEnded=false;
+        let deltasSent=false;
+        let streamed='';
+        try{
+          writer.write({type:'start'});
+          for await(const event of session.events){
+            if(event.type==='retrieval'){
+              if(!retrievalSent){
+                writer.write({type:'data-retrieval',data:{sources:event.sources},transient:true});
+                retrievalSent=true;
+              }
+            }else if(event.type==='delta'){
+              if(!event.text)continue;
+              if(!textStarted){writer.write({type:'text-start',id:'rag-answer'});textStarted=true;}
+              writer.write({type:'text-delta',id:'rag-answer',delta:event.text});
+              streamed+=event.text;
+              deltasSent=true;
+            }else{
+              answer=event.answer;
+            }
+          }
+          if(!answer)throw new Error('Document answer stream ended without a terminal answer');
+          if(!retrievalSent){
+            writer.write({type:'data-retrieval',data:{sources:answer.citations},transient:true});
+            retrievalSent=true;
+          }
+          if(!deltasSent){
+            if(!textStarted){writer.write({type:'text-start',id:'rag-answer'});textStarted=true;}
+            if(answer.answer)writer.write({type:'text-delta',id:'rag-answer',delta:answer.answer});
+            streamed=answer.answer;
+          }else if(answer.answer!==streamed){
+            if(answer.answer.startsWith(streamed)){
+              const suffix=answer.answer.slice(streamed.length);
+              if(suffix)writer.write({type:'text-delta',id:'rag-answer',delta:suffix});
+              streamed=answer.answer;
+            }else if(!((streamed.startsWith(answer.answer)&&streamed.slice(answer.answer.length).trim()==='')||streamed.trim()===answer.answer||streamed.trim()===answer.answer.trim())){
+              throw new Error('Document answer stream did not match the terminal answer');
+            }
+          }
+          if(!textStarted){writer.write({type:'text-start',id:'rag-answer'});textStarted=true;}
+          writer.write({type:'text-end',id:'rag-answer'});
+          textEnded=true;
+          for(const citation of answer.citations){
+            writer.write({
+              type:'source-url',
+              sourceId:`${citation.documentId}:${citation.page}:${citation.chunkId}`,
+              url:`/api/v1/documents/${citation.documentId}/crop?page=${citation.page}&chunkId=${encodeURIComponent(citation.chunkId)}`,
+              title:`Page ${citation.page}`,
+            });
+          }
+          writer.write({type:'finish',finishReason:'stop'});
+          completed=true;
+        }catch(error){
+          if(textStarted&&!textEnded)writer.write({type:'text-end',id:'rag-answer'});
+          throw error;
+        }finally{
+          await session.close();
         }
-        writer.write({type:'text-start',id:'rag-answer'});
-        writer.write({type:'text-delta',id:'rag-answer',delta:result.answer});
-        writer.write({type:'text-end',id:'rag-answer'});
-        writer.write({type:'finish',finishReason:'stop'});
       },
       onError:()=> 'Could not answer this document question.',
-      onFinish:({responseMessage})=>this.repository.saveMessage(chatId,'assistant',responseMessage.parts),
+      onFinish:async({responseMessage,outcome})=>{
+        if(!completed||!answer||outcome.status==='failed'||outcome.status==='aborted')return;
+        const parts=responseMessage.parts.map(part=>part.type==='text'?{...part,text:answer!.answer}:part);
+        await this.repository.saveMessage(chatId,'assistant',parts);
+      },
     });
-    return createUIMessageStreamResponse({stream});
+    // Prevent the Next.js proxy from buffering small SSE events in gzip.
+    return createUIMessageStreamResponse({stream, headers: {'Cache-Control': 'private, no-store, no-transform'}});
   }
 }

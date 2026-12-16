@@ -24,7 +24,7 @@ type QueryResult = { rowCount?: number; rows?: unknown[] };
 
 function setup(options: { existing?: unknown; activeCount?: number; dailyCount?: number } = {}) {
   const client = {
-    query: vi.fn(async (query: string): Promise<QueryResult> => {
+    query: vi.fn(async (query: string, _values?: unknown[]): Promise<QueryResult> => {
       if (query.includes('SELECT d.id')) {
         return { rows: options.existing ? [options.existing] : [] };
       }
@@ -81,7 +81,7 @@ describe('FilesService RAG storage', () => {
     expect(calls[6]![0]).toContain('INSERT INTO files');
     expect(calls[7]![0]).toContain('INSERT INTO rag_documents');
     expect(calls[8]![0]).toBe('COMMIT');
-    const ragInsert = calls[7]![1] as unknown[];
+    const ragInsert = calls[7]![1];
     expect(ragInsert).toEqual([
       result.attachment.id,
       ownerId,

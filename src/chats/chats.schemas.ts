@@ -21,6 +21,7 @@ export const streamSchema = z.object({
       context.addIssue({ code: 'custom', message: 'Duplicate document identifiers' });
     }
   }),
+  ragStrategy: z.enum(['kg', 'vector']).optional().default('kg'),
   acceptProcessing: z.boolean().optional(),
 }).refine(({ messages }) => messages.at(-1)?.role === 'user', 'Latest message must be from the user').refine(
   ({ ragDocumentId, ragDocumentIds }) => !(ragDocumentId && ragDocumentIds),

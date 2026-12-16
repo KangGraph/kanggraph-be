@@ -6,8 +6,10 @@ const lockKey = (ownerId: string, sha256: string) => `private-worker:${ownerId}:
 const documentColumns = `id, user_id AS "userId", name, content_sha256 AS "contentSha256",
   object_prefix AS "objectPrefix", status, stage, managed_by AS "managedBy",
   expires_at AS "expiresAt", total_pages AS "totalPages",
-  processed_pages AS "processedPages", error,
+  processed_pages AS "processedPages", ready_strategies AS "readyStrategies", error,
   lease_expires_at AS "leaseExpiresAt", attempts, created_at AS "createdAt"`;
+
+export type RagStrategy = 'kg' | 'vector';
 
 export type RagDocument = {
   id: string;
@@ -21,6 +23,7 @@ export type RagDocument = {
   expiresAt: Date;
   totalPages: number | null;
   processedPages?: number | null;
+  readyStrategies?: RagStrategy[] | null;
   error?: string | null;
   leaseExpiresAt: Date | null;
   attempts?: number;
@@ -79,11 +82,26 @@ export class RagDocumentsRepository {
     return rows as RagDocument[];
   }
 
-  async withPrefixLocks<T>(prefixes: RagDocumentPrefix[], work: () => Promise<T>): Promise<T> {
+  async acquirePrefixLocks(
+    prefixes: RagDocumentPrefix[],
+  ): Promise<{ release: () => Promise<void> }> {
     const keys = [...new Set(prefixes.map(({ userId, contentSha256 }) => lockKey(userId, contentSha256)))].sort((a, b) => a.localeCompare(b));
     const client = await this.db.connect();
     const acquired: string[] = [];
+    let released = false;
     let broken = false;
+    const release = async () => {
+      if (released) return;
+      released = true;
+      for (let index = acquired.length - 1; index >= 0; index -= 1) {
+        try {
+          await client.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [acquired[index]]);
+        } catch {
+          broken = true;
+        }
+      }
+      client.release(broken);
+    };
     try {
       for (const key of keys) {
         const { rows } = await client.query(
@@ -93,16 +111,19 @@ export class RagDocumentsRepository {
         if (rows[0]?.locked !== true) throw new RagDocumentBusyError();
         acquired.push(key);
       }
+      return { release };
+    } catch (error) {
+      await release();
+      throw error;
+    }
+  }
+
+  async withPrefixLocks<T>(prefixes: RagDocumentPrefix[], work: () => Promise<T>): Promise<T> {
+    const locks = await this.acquirePrefixLocks(prefixes);
+    try {
       return await work();
     } finally {
-      for (let index = acquired.length - 1; index >= 0; index -= 1) {
-        try {
-          await client.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', [acquired[index]]);
-        } catch {
-          broken = true;
-        }
-      }
-      client.release(broken);
+      await locks.release();
     }
   }
 
@@ -127,7 +148,7 @@ export class RagDocumentsRepository {
        RETURNING d.id, d.user_id AS "userId", d.name, d.content_sha256 AS "contentSha256",
          d.object_prefix AS "objectPrefix", d.status, d.stage, d.managed_by AS "managedBy",
          d.expires_at AS "expiresAt", d.total_pages AS "totalPages",
-         d.processed_pages AS "processedPages", d.error,
+         d.processed_pages AS "processedPages", d.ready_strategies AS "readyStrategies", d.error,
          d.lease_expires_at AS "leaseExpiresAt", d.attempts, d.created_at AS "createdAt"`,
       [leaseToken, leaseExpiresAt, PRIVATE_WORKER_MANAGED_BY],
     );
@@ -152,14 +173,20 @@ export class RagDocumentsRepository {
     return rowCount === 1;
   }
 
-  async markIndexed(id: string, leaseToken: string, pages: number): Promise<boolean> {
+  async markIndexed(
+    id: string,
+    leaseToken: string,
+    pages: number,
+    readyStrategies: RagStrategy[],
+  ): Promise<boolean> {
     const { rowCount } = await this.db.query(
       `UPDATE rag_documents
        SET status = 'ready', stage = 'ready', total_pages = $3, processed_pages = $3,
-           error = NULL, lease_token = NULL, lease_expires_at = NULL, updated_at = now()
+           ready_strategies = $5::jsonb, error = NULL, lease_token = NULL,
+           lease_expires_at = NULL, updated_at = now()
        WHERE id = $1 AND managed_by = $2 AND status = 'indexing'
          AND lease_token = $4 AND expires_at > now()`,
-      [id, PRIVATE_WORKER_MANAGED_BY, pages, leaseToken],
+      [id, PRIVATE_WORKER_MANAGED_BY, pages, leaseToken, JSON.stringify(readyStrategies)],
     );
     return rowCount === 1;
   }

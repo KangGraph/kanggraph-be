@@ -4,6 +4,9 @@ import { request as httpRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { z } from 'zod';
 import { MAX_RAG_INDEX_BYTES } from '../files/files.service.js';
+import type { RagStrategy } from './rag-documents.repository.js';
+
+export type { RagStrategy };
 
 const fingerprintSchema = z.strictObject({
   fingerprint: z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/),
@@ -31,7 +34,7 @@ const privateProgressResponseSchema = z.strictObject({
   total_pages: z.number().int().min(1).max(100_000).nullable(),
 });
 const privateIndexResponseSchema = z.strictObject({
-  strategy: z.literal('kg'),
+  strategy: z.enum(['kg', 'vector']),
   owner_id: z.string().uuid(),
   document_id: documentIdSchema,
   pages: z.number().int().min(1).max(10),
@@ -44,10 +47,22 @@ const privateCitationSchema = z.strictObject({
   chunk_id: z.string().regex(/^[0-9a-f]{12}-p[1-9][0-9]*-(0|[1-9][0-9]*)$/),
   asset_id: z.string().min(1).max(128).nullable().optional(),
 });
+const retrievalEventSchema = z.strictObject({
+  type: z.literal('retrieval'),
+  data: z.strictObject({
+    sources: z.array(privateCitationSchema).max(5000),
+  }),
+});
+const deltaEventSchema = z.strictObject({
+  type: z.literal('delta'),
+  data: z.strictObject({
+    text: z.string().max(32_000),
+  }),
+});
 const answerEventSchema = z.strictObject({
   type: z.literal('answer'),
   data: z.strictObject({
-    strategy: z.literal('kg'),
+    strategy: z.enum(['kg', 'vector']),
     document_ids: z.array(documentIdSchema).min(1).max(32),
     answer: z.string().min(1).max(32_000),
     citations: z.array(privateCitationSchema).max(5000),
@@ -66,10 +81,12 @@ const privateErrorSchema = z.strictObject({
     message: z.string().min(1).max(4096),
   }),
 });
-const ragEndpoints = new Set(['v1/config', 'v1/answer', 'v1/index', 'v1/index/progress', 'v1/ask']);
+const maximumCropBytes = 4 * 1024 * 1024;
+const chunkIdPattern = /^[0-9a-f]{12}-p([1-9][0-9]*)-(0|[1-9][0-9]*)$/;
+const ragEndpoints = new Set(['v1/config', 'v1/answer', 'v1/index', 'v1/index/progress', 'v1/ask', 'v1/crop']);
 const localServiceHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
 
-type RagEndpoint = 'v1/config' | 'v1/answer' | 'v1/index' | 'v1/index/progress' | 'v1/ask';
+type RagEndpoint = 'v1/config' | 'v1/answer' | 'v1/index' | 'v1/index/progress' | 'v1/ask' | 'v1/crop';
 export type RagAnswer = z.infer<typeof answerSchema>;
 export type RagPrivateCitation = {
   documentId: string;
@@ -80,6 +97,18 @@ export type RagPrivateCitation = {
 export type RagPrivateAnswer = {
   answer: string;
   citations: RagPrivateCitation[];
+};
+export type RagPrivateAskEvent =
+  | { type: 'retrieval'; sources: RagPrivateCitation[] }
+  | { type: 'delta'; text: string }
+  | { type: 'answer'; answer: RagPrivateAnswer };
+export type RagPrivateAskStream = {
+  events: AsyncIterable<RagPrivateAskEvent>;
+  cancel(): void;
+};
+export type RagAskHandlers = {
+  onRetrieval?: (sources: RagPrivateCitation[]) => void;
+  onDelta?: (delta: string) => void;
 };
 export type RagIndexProgress = {
   stage: string;
@@ -181,10 +210,23 @@ export class RagClient {
     return signal ? AbortSignal.any([signal, timeout]) : timeout;
   }
 
+  private parseStrategy(value: RagStrategy | undefined): RagStrategy {
+    const strategy = value ?? 'kg';
+    if (strategy !== 'kg' && strategy !== 'vector') throw new RagUnavailableError();
+    return strategy;
+  }
+
   async indexPrivateDocument(
-    input: { ownerId: string; documentId: string; pdf: Buffer; maxPages?: number },
+    input: {
+      ownerId: string;
+      documentId: string;
+      pdf: Buffer;
+      strategy?: RagStrategy;
+      maxPages?: number;
+    },
     signal?: AbortSignal,
   ) {
+    const strategy = this.parseStrategy(input.strategy);
     if (
       !z.string().uuid().safeParse(input.ownerId).success ||
       !documentIdSchema.safeParse(input.documentId).success ||
@@ -200,7 +242,7 @@ export class RagClient {
     const body = JSON.stringify({
       owner_id: input.ownerId,
       document_id: input.documentId,
-      strategy: 'kg',
+      strategy,
       ...(input.maxPages === undefined ? {} : { max_pages: input.maxPages }),
       pdf_base64: input.pdf.toString('base64'),
     });
@@ -225,6 +267,7 @@ export class RagClient {
     );
     if (
       !parsed.success ||
+      parsed.data.strategy !== strategy ||
       parsed.data.owner_id !== input.ownerId ||
       parsed.data.document_id !== input.documentId
     ) {
@@ -275,10 +318,66 @@ export class RagClient {
     };
   }
 
-  async askPrivateDocuments(
-    input: { ownerId: string; documentIds: string[]; question: string },
+  private validateCitations(
+    citations: z.infer<typeof privateCitationSchema>[],
+    documentIds: string[],
+  ): RagPrivateCitation[] {
+    const allowed = new Set(documentIds);
+    const seen = new Set<string>();
+    return citations.flatMap((citation) => {
+      const chunkPage = /-p([1-9][0-9]*)-/.exec(citation.chunk_id)?.[1];
+      if (
+        citation.document_id.slice(0, 12) !== citation.chunk_id.slice(0, 12) ||
+        Number(chunkPage) !== citation.page ||
+        !allowed.has(citation.document_id)
+      ) {
+        throw new RagUnavailableError();
+      }
+      const key = `${citation.document_id}:${citation.chunk_id}`;
+      if (seen.has(key)) return [];
+      seen.add(key);
+      return [
+        {
+          documentId: citation.document_id,
+          page: citation.page,
+          chunkId: citation.chunk_id,
+          ...(citation.asset_id ? { assetId: citation.asset_id } : {}),
+        },
+      ];
+    });
+  }
+
+  private validateAnswer(
+    data: z.infer<typeof answerEventSchema>['data'],
+    documentIds: string[],
+    strategy: RagStrategy,
+  ): RagPrivateAnswer {
+    if (
+      data.strategy !== strategy ||
+      data.document_ids.length !== documentIds.length ||
+      data.document_ids.some((id, index) => id !== documentIds[index])
+    ) {
+      throw new RagUnavailableError();
+    }
+    if ((data.answer === 'Not answerable') !== (data.citations.length === 0)) {
+      throw new RagUnavailableError();
+    }
+    return {
+      answer: data.answer,
+      citations: this.validateCitations(data.citations, documentIds),
+    };
+  }
+
+  async openPrivateAsk(
+    input: {
+      ownerId: string;
+      documentIds: string[];
+      question: string;
+      strategy?: RagStrategy;
+    },
     signal?: AbortSignal,
-  ): Promise<RagPrivateAnswer> {
+  ): Promise<RagPrivateAskStream> {
+    const strategy = this.parseStrategy(input.strategy);
     if (
       !z.string().uuid().safeParse(input.ownerId).success ||
       input.documentIds.length < 1 ||
@@ -293,8 +392,9 @@ export class RagClient {
     const body = JSON.stringify({
       owner_id: input.ownerId,
       document_ids: input.documentIds,
-      strategy: 'kg',
+      strategy,
       question: input.question,
+      stream: true,
     });
     if (Buffer.byteLength(body, 'utf8') > 64 * 1024) {
       throw new RagUnavailableError();
@@ -318,61 +418,183 @@ export class RagClient {
       response.destroy();
       throw new RagUnavailableError();
     }
-    const encoded = await this.readBuffer(response, maximumPrivateAnswerBytes);
-    let bodyText: string;
-    try {
-      bodyText = new TextDecoder('utf-8', { fatal: true }).decode(encoded);
-    } catch {
+    let cancelled = false;
+    const cancel = () => {
+      cancelled = true;
+      response.destroy();
+    };
+    const events = this.readPrivateAskEvents(
+      response,
+      input.documentIds,
+      strategy,
+      () => cancelled,
+    );
+    return { events, cancel };
+  }
+
+  private async *readPrivateAskEvents(
+    response: IncomingMessage,
+    documentIds: string[],
+    strategy: RagStrategy,
+    isCancelled: () => boolean,
+  ): AsyncGenerator<RagPrivateAskEvent> {
+    let totalBytes = 0;
+    let pending = '';
+    let retrievalSeen = false;
+    let deltaSeen = false;
+    let accumulated = '';
+    let terminal: RagPrivateAnswer | undefined;
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    const handleLine = (line: string): RagPrivateAskEvent | undefined => {
+      if (!line) throw new RagUnavailableError();
+      let event: unknown;
+      try {
+        event = JSON.parse(line) as unknown;
+      } catch {
+        throw new RagUnavailableError();
+      }
+      if (errorEventSchema.safeParse(event).success) {
+        throw new RagUnavailableError();
+      }
+      const retrieval = retrievalEventSchema.safeParse(event);
+      if (retrieval.success) {
+        if (retrievalSeen || deltaSeen) throw new RagUnavailableError();
+        retrievalSeen = true;
+        return {
+          type: 'retrieval',
+          sources: this.validateCitations(retrieval.data.data.sources, documentIds),
+        };
+      }
+      const delta = deltaEventSchema.safeParse(event);
+      if (delta.success) {
+        if (!retrievalSeen) throw new RagUnavailableError();
+        deltaSeen = true;
+        accumulated += delta.data.data.text;
+        if (accumulated.length > 32_000) throw new RagUnavailableError();
+        return delta.data.data.text.length > 0
+          ? { type: 'delta', text: delta.data.data.text }
+          : undefined;
+      }
+      const answer = answerEventSchema.safeParse(event);
+      if (answer.success) {
+        if (terminal) throw new RagUnavailableError();
+        terminal = this.validateAnswer(answer.data.data, documentIds, strategy);
+        return undefined;
+      }
       throw new RagUnavailableError();
-    }
-    if (!bodyText.endsWith('\n')) throw new RagUnavailableError();
-    const lines = bodyText.slice(0, -1).split('\n');
-    if (lines.length !== 1 || !lines[0]) throw new RagUnavailableError();
-    let event: unknown;
+    };
     try {
-      event = JSON.parse(lines[0]) as unknown;
-    } catch {
+      for await (const chunk of response) {
+        const bytes = Buffer.from(chunk);
+        totalBytes += bytes.byteLength;
+        if (totalBytes > maximumPrivateAnswerBytes) throw new RagUnavailableError();
+        pending += decoder.decode(bytes, { stream: true });
+        let newlineIndex: number;
+        while ((newlineIndex = pending.indexOf('\n')) >= 0) {
+          if (terminal) throw new RagUnavailableError();
+          const line = pending.slice(0, newlineIndex);
+          pending = pending.slice(newlineIndex + 1);
+          const event = handleLine(line);
+          if (event) yield event;
+        }
+      }
+      pending += decoder.decode();
+      if (pending.length > 0) {
+        if (terminal) throw new RagUnavailableError();
+        const event = handleLine(pending);
+        if (event) yield event;
+      }
+      if (!terminal) throw new RagUnavailableError();
+      yield { type: 'answer', answer: terminal };
+    } catch (error) {
+      if (isCancelled()) return;
+      if (error instanceof RagUnavailableError) throw error;
       throw new RagUnavailableError();
+    } finally {
+      response.destroy();
     }
-    const errorEvent = errorEventSchema.safeParse(event);
-    if (errorEvent.success) throw new RagUnavailableError();
-    const parsed = answerEventSchema.safeParse(event);
+  }
+
+  async askPrivateDocuments(
+    input: {
+      ownerId: string;
+      documentIds: string[];
+      question: string;
+      strategy?: RagStrategy;
+    },
+    signal?: AbortSignal,
+    handlers?: RagAskHandlers,
+  ): Promise<RagPrivateAnswer> {
+    const stream = await this.openPrivateAsk(input, signal);
+    let answer: RagPrivateAnswer | undefined;
+    try {
+      for await (const event of stream.events) {
+        if (event.type === 'retrieval') handlers?.onRetrieval?.(event.sources);
+        else if (event.type === 'delta') handlers?.onDelta?.(event.text);
+        else answer = event.answer;
+      }
+    } finally {
+      stream.cancel();
+    }
+    if (!answer) throw new RagUnavailableError();
+    return answer;
+  }
+
+  async cropPrivateDocument(
+    input: { ownerId: string; documentId: string; page: number; chunkId: string },
+    signal?: AbortSignal,
+  ): Promise<Buffer> {
     if (
-      !parsed.success ||
-      parsed.data.data.document_ids.length !== input.documentIds.length ||
-      parsed.data.data.document_ids.some((id, index) => id !== input.documentIds[index])
+      !z.string().uuid().safeParse(input.ownerId).success ||
+      !documentIdSchema.safeParse(input.documentId).success ||
+      !Number.isInteger(input.page) ||
+      input.page < 1 ||
+      input.page > 10 ||
+      typeof input.chunkId !== 'string' ||
+      input.chunkId.length > 128 ||
+      !chunkIdPattern.test(input.chunkId)
     ) {
       throw new RagUnavailableError();
     }
-    const { answer, citations } = parsed.data.data;
-    if ((answer === 'Not answerable') !== (citations.length === 0)) {
+    const chunkPage = /-p([1-9][0-9]*)-/.exec(input.chunkId)?.[1];
+    if (
+      input.chunkId.slice(0, 12) !== input.documentId.slice(0, 12) ||
+      Number(chunkPage) !== input.page
+    ) {
       throw new RagUnavailableError();
     }
-    const seen = new Set<string>();
-    return {
-      answer,
-      citations: citations.flatMap((citation) => {
-        const chunkPage = /-p([1-9][0-9]*)-/.exec(citation.chunk_id)?.[1];
-        if (
-          citation.document_id.slice(0, 12) !== citation.chunk_id.slice(0, 12) ||
-          Number(chunkPage) !== citation.page ||
-          !input.documentIds.includes(citation.document_id)
-        ) {
-          throw new RagUnavailableError();
-        }
-        const key = `${citation.document_id}:${citation.chunk_id}`;
-        if (seen.has(key)) return [];
-        seen.add(key);
-        return [
-          {
-            documentId: citation.document_id,
-            page: citation.page,
-            chunkId: citation.chunk_id,
-            ...(citation.asset_id ? { assetId: citation.asset_id } : {}),
-          },
-        ];
-      }),
-    };
+    const body = JSON.stringify({
+      owner_id: input.ownerId,
+      document_id: input.documentId,
+      page: input.page,
+      chunk_id: input.chunkId,
+    });
+    const response = await this.request(
+      'v1/crop',
+      'POST',
+      this.headers(true),
+      body,
+      this.signal(signal, 15_000),
+    ).catch(() => {
+      throw new RagUnavailableError();
+    });
+    if (response.statusCode !== 200) {
+      await this.readPrivateError(response);
+      throw new RagUnavailableError();
+    }
+    const contentType = response.headers['content-type']?.split(';')[0]?.trim().toLowerCase();
+    if (contentType !== 'image/png') {
+      response.destroy();
+      throw new RagUnavailableError();
+    }
+    const declaredLength = Number(response.headers['content-length']);
+    if (Number.isFinite(declaredLength) && declaredLength > maximumCropBytes) {
+      response.destroy();
+      throw new RagUnavailableError();
+    }
+    const bodyBytes = await this.readBuffer(response, maximumCropBytes);
+    if (bodyBytes.byteLength === 0) throw new RagUnavailableError();
+    return bodyBytes;
   }
 
   private async readPrivateError(response: IncomingMessage): Promise<never> {
