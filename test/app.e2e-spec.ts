@@ -13,11 +13,20 @@ describe('Document access (e2e)', () => {
     }).compile();
 
     app = moduleFixture.createNestApplication();
+    app.setGlobalPrefix('api/v1');
     await app.init();
   });
 
+  it('reports safe liveness without authentication or sensitive details', async () => {
+    const response = await request(app.getHttpServer())
+      .get('/api/v1/healthz')
+      .expect(200);
+    expect(response.body).toEqual({ status: 'ok' });
+    expect(response.headers['cache-control']).toBe('no-store');
+  });
+
   it('rejects anonymous document listing', () => {
-    return request(app.getHttpServer()).get('/documents').expect(401);
+    return request(app.getHttpServer()).get('/api/v1/documents').expect(401);
   });
 
   afterEach(async () => {

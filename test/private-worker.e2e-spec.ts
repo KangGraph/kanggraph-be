@@ -144,7 +144,10 @@ suite('Private worker backend integration', () => {
       AUTH_SECRET: process.env.AUTH_SECRET,
       AI_API_KEY: process.env.AI_API_KEY,
       NODE_ENV: process.env.NODE_ENV,
+      CHAT_RATE_LIMIT_MAX_REQUESTS: process.env.CHAT_RATE_LIMIT_MAX_REQUESTS,
+      CHAT_RATE_LIMIT_WINDOW_SECONDS: process.env.CHAT_RATE_LIMIT_WINDOW_SECONDS,
       RAG_ENABLED: process.env.RAG_ENABLED,
+      RAG_PROVIDER_CAPS_ACKNOWLEDGED: process.env.RAG_PROVIDER_CAPS_ACKNOWLEDGED,
       RAG_API_URL: process.env.RAG_API_URL,
       RAG_SERVICE_TOKEN: process.env.RAG_SERVICE_TOKEN,
       RAG_MAX_ACTIVE_DOCUMENTS: process.env.RAG_MAX_ACTIVE_DOCUMENTS,
@@ -260,7 +263,10 @@ suite('Private worker backend integration', () => {
     process.env.AUTH_SECRET = randomUUID() + randomUUID();
     process.env.AI_API_KEY = 'synthetic-test-key';
     process.env.NODE_ENV = 'test';
+    process.env.CHAT_RATE_LIMIT_MAX_REQUESTS = '100';
+    process.env.CHAT_RATE_LIMIT_WINDOW_SECONDS = '60';
     process.env.RAG_ENABLED = 'true';
+    process.env.RAG_PROVIDER_CAPS_ACKNOWLEDGED = 'false';
     process.env.RAG_API_URL = `http://127.0.0.1:${workerAddress.port}`;
     process.env.RAG_SERVICE_TOKEN = 'synthetic-private-worker-token';
     process.env.RAG_MAX_ACTIVE_DOCUMENTS = '5';
@@ -371,6 +377,10 @@ suite('Private worker backend integration', () => {
       ...(ragStrategy ? { ragStrategy } : {}),
       ...(consent ? { acceptProcessing: true } : {}),
     });
+
+    const health = await request(app.getHttpServer()).get('/api/v1/healthz').expect(200);
+    expect(health.body).toEqual({ status: 'ok' });
+    expect(health.headers['cache-control']).toBe('no-store');
 
     await expect(owner.get('/api/v1/documents/config').expect(200)).resolves.toMatchObject({
       body: {
@@ -530,6 +540,7 @@ suite('Private worker backend integration', () => {
     await owner.delete(`/api/v1/documents/${uploaded.id}`).expect(204);
     const afterDelete = await owner.get('/api/v1/documents').expect(200);
     expect(afterDelete.body.some(({ id }: { id: string }) => id === uploaded.id)).toBe(false);
+    await owner.get(`/api/v1/files/${uploaded.id}`).expect(404);
     expect(storedFiles.has(uploaded.id)).toBe(false);
     const remainingFiles = await database.query('SELECT id FROM files WHERE id = $1', [uploaded.id]);
     expect(remainingFiles.rows).toHaveLength(0);
@@ -546,6 +557,7 @@ suite('Private worker backend integration', () => {
     const beforeExpiryAsk = workerRequests.filter(({ path }) => path === '/v1/ask').length;
     const beforeExpiryCrop = workerRequests.filter(({ path }) => path === '/v1/crop').length;
     await database.query('UPDATE rag_documents SET expires_at = now() - interval \'1 minute\' WHERE id = $1', [otherUploaded.id]);
+    await otherOwner.get(`/api/v1/files/${otherUploaded.id}`).expect(404);
     await stream(otherOwner, otherChatId, [otherUploaded.id]).expect(410);
     await otherOwner
       .get(`/api/v1/documents/${otherUploaded.id}/crop?page=1&chunkId=${encodeURIComponent(chunkId)}`)
@@ -561,6 +573,28 @@ suite('Private worker backend integration', () => {
     expect(expiredRows.rows.map(({ status }) => status)).toEqual(['expired', 'expired']);
     const artifactService = app.get(RagWorkerArtifactsService);
     expect(artifactService.isEnabled()).toBe(true);
+  }, 60_000);
+
+  it('enforces a per-user chat rate limit with a safe 429 and Retry-After before paid work', async () => {
+    await database.query(
+      `INSERT INTO chat_rate_limits (user_id, window_started_at, request_count)
+       VALUES ($1, now(), 1000)
+       ON CONFLICT (user_id) DO UPDATE
+       SET window_started_at = now(), request_count = 1000`,
+      [ownerUserId],
+    );
+    const beforeAsk = workerRequests.filter(({ path }) => path === '/v1/ask').length;
+    const limited = await owner.post(`/api/v1/chats/${ownerChatId}/stream`).send({
+      messages: [{ id: randomUUID(), role: 'user', parts: [{ type: 'text', text: 'Rate limited question' }] }],
+      modelId: 'synthetic-model',
+    }).expect(429);
+    expect(limited.headers['retry-after']).toMatch(/^[1-9][0-9]*$/);
+    expect(limited.body).toEqual({
+      statusCode: 429,
+      message: 'Too many chat requests. Please try again later.',
+    });
+    expect(workerRequests.filter(({ path }) => path === '/v1/ask')).toHaveLength(beforeAsk);
+    await database.query('DELETE FROM chat_rate_limits WHERE user_id = $1', [ownerUserId]);
   }, 60_000);
 
   it('preserves KG when vector indexing is unavailable and supports legacy terminal-only asks', async () => {

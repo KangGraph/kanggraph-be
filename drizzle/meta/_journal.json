@@ -50,6 +50,13 @@
       "when": 1797403431256,
       "tag": "0006_document_chat",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797405956327,
+      "tag": "0007_chat_rate_limit",
+      "breakpoints": true
     }
   ]
 }

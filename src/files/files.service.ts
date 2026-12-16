@@ -247,10 +247,20 @@ export class FilesService {
 
   async getOwned(owner: string, id: string) {
     const { rows } = await this.db.query(
-      'SELECT filename,mime_type AS "mimeType",size,path FROM files WHERE id=$1 AND user_id=$2',
+      `SELECT f.filename, f.mime_type AS "mimeType", f.size, f.path,
+              d.id AS "ragDocumentId",
+              (d.status IN ('queued', 'indexing', 'ready', 'failed') AND d.expires_at > now()) AS "ragAccessible"
+       FROM files f
+       LEFT JOIN rag_documents d ON d.id = f.id AND d.user_id = f.user_id
+       WHERE f.id=$1 AND f.user_id=$2`,
       [id, owner],
     );
-    if (!rows[0] || rows[0].path !== id || !uuidPattern.test(id)) {
+    if (
+      !rows[0] ||
+      rows[0].path !== id ||
+      !uuidPattern.test(id) ||
+      (rows[0].ragDocumentId && rows[0].ragAccessible !== true)
+    ) {
       throw new NotFoundException('File not found');
     }
 

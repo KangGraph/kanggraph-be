@@ -7,9 +7,11 @@ import {
 } from 'ai';
 import {
   BadRequestException,
+  Logger,
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { ChatRateLimitError } from './chat-rate-limit.service.js';
 import { ChatsService } from './chats.service.js';
 import type { DocumentAskEvent, DocumentAskStream } from '../documents/documents.service.js';
 
@@ -71,13 +73,15 @@ function setup(existingMessages: unknown[] = [], events?: DocumentAskEvent[]) {
   const documents = {
     openAskMany: vi.fn(async () => defaultSession),
   };
+  const rateLimit = { consume: vi.fn().mockResolvedValue(undefined) };
   const service = new ChatsService(
     repository as never,
     models as never,
     {} as never,
     documents as never,
+    rateLimit as never,
   );
-  return { repository, models, documents, service };
+  return { repository, models, documents, rateLimit, service };
 }
 
 const userMessage = (text: string) =>
@@ -344,6 +348,7 @@ describe('ChatsService', () => {
       { list: vi.fn().mockResolvedValue({ models: [{ id: 'm1' }] }), provider: vi.fn() } as never,
       {} as never,
       documents as never,
+      { consume: vi.fn().mockResolvedValue(undefined) } as never,
     );
     const response = await controlled.stream(
       'c1',
@@ -407,6 +412,7 @@ describe('ChatsService', () => {
       { list: vi.fn().mockResolvedValue({ models: [{ id: 'm1' }] }), provider: vi.fn() } as never,
       {} as never,
       documents as never,
+      { consume: vi.fn().mockResolvedValue(undefined) } as never,
     );
     const response = await controlled.stream(
       'c1',
@@ -512,9 +518,66 @@ describe('ChatsService', () => {
       {} as never,
       {} as never,
       {} as never,
+      {} as never,
     );
     await expect(service.vote('u1', 'c1', 'missing', 'up')).rejects.toThrow(
       'Message not found',
     );
+  });
+
+  it('enforces the per-user chat rate limit before paid ordinary and document chat work', async () => {
+    for (const documentChat of [false, true]) {
+      const { documents, models, rateLimit, repository, service } = setup();
+      rateLimit.consume.mockRejectedValueOnce(new ChatRateLimitError(17));
+
+      const error = await (documentChat
+        ? service.stream('c1', 'u1', [userMessage('Question')], 'm1', firstDocumentId, true)
+        : service.stream('c1', 'u1', [userMessage('Question')], 'm1')
+      ).catch((failure) => failure);
+
+      expect(error).toBeInstanceOf(ChatRateLimitError);
+      expect((error as ChatRateLimitError).getStatus()).toBe(429);
+      expect((error as ChatRateLimitError).retryAfterSeconds).toBe(17);
+      expect(rateLimit.consume).toHaveBeenCalledWith('u1');
+      expect(models.list).not.toHaveBeenCalled();
+      expect(generateText).not.toHaveBeenCalled();
+      expect(streamText).not.toHaveBeenCalled();
+      expect(documents.openAskMany).not.toHaveBeenCalled();
+      expect(repository.saveMessage).not.toHaveBeenCalled();
+    }
+  });
+
+  it('logs safe stream latency with null cost when no cost is reported', async () => {
+    const log = vi.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    try {
+      const { service } = setup();
+      const response = await service.stream(
+        'c1',
+        'u1',
+        [userMessage('What is the contract term?')],
+        'm1',
+        firstDocumentId,
+        true,
+      );
+      await response.text();
+
+      const entry = log.mock.calls
+        .map(([message]) => String(message))
+        .filter((message) => message.includes('chat_stream'))
+        .map((message) => JSON.parse(message) as Record<string, unknown>)
+        .at(-1);
+      expect(entry).toMatchObject({
+        event: 'chat_stream',
+        mode: 'document',
+        outcome: 'completed',
+        strategy: 'kg',
+        costUsd: null,
+      });
+      expect(entry?.latencyMs).toEqual(expect.any(Number));
+      expect(JSON.stringify(entry)).not.toContain('What is the contract term?');
+      expect(JSON.stringify(entry)).not.toContain(firstDocumentId);
+    } finally {
+      log.mockRestore();
+    }
   });
 });

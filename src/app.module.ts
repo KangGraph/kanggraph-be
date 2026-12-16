@@ -7,8 +7,10 @@ import { AppConfigModule } from './config/config.module.js';
 import { ArtifactsModule } from './artifacts/artifacts.module.js';
 import { FilesModule } from './files/files.module.js';
 import { DocumentsModule } from './documents/documents.module.js';
+import { HealthController } from './health/health.controller.js';
 
 @Module({
   imports: [AppConfigModule, DatabaseModule, AuthModule, ModelsModule, ChatsModule, ArtifactsModule, FilesModule, DocumentsModule],
+  controllers: [HealthController],
 })
 export class AppModule {}

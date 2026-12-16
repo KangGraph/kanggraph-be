@@ -17,7 +17,10 @@ describe('validateEnvironment', () => {
       AUTH_SECRET: required.AUTH_SECRET,
       AI_API_KEY: required.AI_API_KEY,
       PORT: 3001,
+      CHAT_RATE_LIMIT_MAX_REQUESTS: 10,
+      CHAT_RATE_LIMIT_WINDOW_SECONDS: 60,
       RAG_ENABLED: false,
+      RAG_PROVIDER_CAPS_ACKNOWLEDGED: false,
       RAG_MAX_UPLOAD_BYTES: 5 * 1024 * 1024,
       RAG_MAX_PAGES: 10,
       RAG_MAX_ACTIVE_DOCUMENTS: 5,
@@ -78,6 +81,65 @@ describe('validateEnvironment', () => {
       RAG_SERVICE_TOKEN: 'local-test-token',
       RAG_MAX_PAGES: 10,
     });
+  });
+
+  it('accepts bounded configurable chat rate limits and rejects invalid values', () => {
+    expect(
+      validateEnvironment({
+        ...required,
+        CHAT_RATE_LIMIT_MAX_REQUESTS: '3',
+        CHAT_RATE_LIMIT_WINDOW_SECONDS: '15',
+      }),
+    ).toMatchObject({
+      CHAT_RATE_LIMIT_MAX_REQUESTS: 3,
+      CHAT_RATE_LIMIT_WINDOW_SECONDS: 15,
+    });
+    for (const invalid of [
+      { CHAT_RATE_LIMIT_MAX_REQUESTS: '0' },
+      { CHAT_RATE_LIMIT_MAX_REQUESTS: '1001' },
+      { CHAT_RATE_LIMIT_WINDOW_SECONDS: '0' },
+      { CHAT_RATE_LIMIT_WINDOW_SECONDS: '3601' },
+    ]) {
+      expect(() => validateEnvironment({ ...required, ...invalid })).toThrow();
+    }
+  });
+
+  it('fails closed when production RAG is enabled without provider-cap acknowledgement, dedicated cleanup/storage and 24h expiry', () => {
+    const production = { ...required, NODE_ENV: 'production' };
+    expect(validateEnvironment(production)).toMatchObject({
+      RAG_ENABLED: false,
+      RAG_PROVIDER_CAPS_ACKNOWLEDGED: false,
+    });
+
+    const dedicatedStorage = {
+      RAG_ARTIFACT_SWEEP_ENABLED: 'true',
+      RAG_ARTIFACT_S3_ENDPOINT_URL: 'https://artifacts.example.test',
+      RAG_ARTIFACT_S3_BUCKET: 'private-worker-artifacts',
+      RAG_ARTIFACT_S3_ACCESS_KEY_ID: 'synthetic-key',
+      RAG_ARTIFACT_S3_SECRET_ACCESS_KEY: 'synthetic-secret',
+      RAG_ARTIFACT_S3_REGION: 'sgp1',
+    };
+    const enabled = {
+      ...production,
+      RAG_ENABLED: 'true',
+      RAG_API_URL: 'http://rag.internal',
+      RAG_SERVICE_TOKEN: 'synthetic-token',
+      RAG_PROVIDER_CAPS_ACKNOWLEDGED: 'true',
+      RAG_RETENTION_HOURS: '24',
+      ...dedicatedStorage,
+    };
+    expect(validateEnvironment(enabled)).toMatchObject({
+      RAG_ENABLED: true,
+      RAG_PROVIDER_CAPS_ACKNOWLEDGED: true,
+      RAG_ARTIFACT_SWEEP_ENABLED: true,
+      RAG_RETENTION_HOURS: 24,
+    });
+
+    expect(() => validateEnvironment({ ...enabled, RAG_PROVIDER_CAPS_ACKNOWLEDGED: 'false' })).toThrow();
+    expect(() => validateEnvironment({ ...enabled, RAG_ARTIFACT_SWEEP_ENABLED: 'false' })).toThrow();
+    expect(() => validateEnvironment({ ...enabled, RAG_RETENTION_HOURS: '25' })).toThrow();
+    expect(() => validateEnvironment({ ...enabled, RAG_ARTIFACT_S3_BUCKET: 'kanggraph-files' })).toThrow();
+    expect(() => validateEnvironment({ ...enabled, RAG_ARTIFACT_S3_BUCKET: undefined })).toThrow();
   });
 
   it('requires isolated explicit artifact storage before enabling cleanup', () => {
