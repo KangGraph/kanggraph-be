@@ -7,6 +7,7 @@ import {
   HttpCode,
   Param,
   Post,
+  Query,
   Req,
   Res,
   UploadedFile as UploadedFileParam,
@@ -63,6 +64,21 @@ export class DocumentsController {
     }
     res.setHeader('Cache-Control', 'private, no-store');
     return this.documents.upload(user.id, file, acceptProcessing);
+  }
+
+  @Get(':id/crop')
+  async crop(
+    @Param('id') id: string,
+    @Req() req: Request,
+    @Query('page') page: unknown,
+    @Query('chunkId') chunkId: unknown,
+    @Res() res: Response,
+  ) {
+    const user = await this.auth.user(this.token(req));
+    res.setHeader('Cache-Control', 'private, no-store');
+    const crop = await this.documents.crop(user.id, id, page, chunkId);
+    res.setHeader('Content-Type', crop.contentType);
+    res.status(200).send(crop.body);
   }
 
   @Delete(':id')

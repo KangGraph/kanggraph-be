@@ -81,6 +81,7 @@ export const ragDocuments = pgTable('rag_documents', {
   page: integer('page'),
   totalPages: integer('total_pages'),
   processedPages: integer('processed_pages'),
+  readyStrategies: jsonb('ready_strategies').$type<('kg' | 'vector')[]>().notNull().default(sql`'[]'::jsonb`),
   error: text('error'),
   attempts: integer('attempts').notNull().default(0),
   availableAt: timestamp('available_at', { withTimezone: true }).notNull().defaultNow(),

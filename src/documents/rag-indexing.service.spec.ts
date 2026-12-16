@@ -6,6 +6,7 @@ import {
   RagBusyError,
   RagPageLimitError,
   RagProviderQuotaError,
+  RagUnavailableError,
   type RagClient,
 } from './rag-client.service.js';
 import { RagIndexingService } from './rag-indexing.service.js';
@@ -62,7 +63,10 @@ function setup(settingsOverride: Record<string, unknown> = {}, document: RagDocu
   };
   const rag = {
     isConfigured: vi.fn().mockReturnValue(true),
-    indexPrivateDocument: vi.fn().mockResolvedValue({ pages: 3, cached: false }),
+    indexPrivateDocument: vi.fn(async (_input: { strategy?: string }) => ({
+      pages: 3,
+      cached: false,
+    })),
     indexProgress: vi.fn().mockResolvedValue(undefined),
   };
   const service = new RagIndexingService(
@@ -77,15 +81,15 @@ function setup(settingsOverride: Record<string, unknown> = {}, document: RagDocu
 beforeEach(() => vi.clearAllMocks());
 
 describe('RagIndexingService', () => {
-  it('claims queued work, sends max_pages, records progress, and marks the document ready', async () => {
-    let resolveIndexing!: (value: { pages: number; cached: boolean }) => void;
-    const indexingPromise = new Promise<{ pages: number; cached: boolean }>((resolve) => {
-      resolveIndexing = resolve;
+  it('indexes KG first, reuses the source for vector, records progress, and marks both strategies ready', async () => {
+    let resolveKg!: (value: { pages: number; cached: boolean }) => void;
+    const kgPromise = new Promise<{ pages: number; cached: boolean }>((resolve) => {
+      resolveKg = resolve;
     });
     const { documents, rag, service } = setup();
-    rag.indexPrivateDocument.mockReturnValue(indexingPromise);
+    rag.indexPrivateDocument.mockImplementationOnce((_input: unknown) => kgPromise);
     rag.indexProgress
-      .mockResolvedValueOnce({ stage: 'embed', processedPages: 1, totalPages: 3 })
+      .mockResolvedValueOnce({ stage: 'graph', processedPages: 1, totalPages: 3 })
       .mockResolvedValue(undefined);
 
     const processed = service.processNext();
@@ -93,25 +97,33 @@ describe('RagIndexingService', () => {
       expect(documents.updateIndexProgress).toHaveBeenCalledWith(
         documentId,
         expect.any(String),
-        'embed',
+        'graph',
         1,
         3,
       );
     });
     const leaseToken = documents.claimNextIndexing.mock.calls[0]![0] as string;
     expect(documents.claimNextIndexing).toHaveBeenCalledWith(leaseToken, expect.any(Date));
-    expect(rag.indexPrivateDocument).toHaveBeenCalledWith(
-      { ownerId, documentId: digest, pdf, maxPages: 10 },
+    expect(rag.indexPrivateDocument).toHaveBeenNthCalledWith(
+      1,
+      { ownerId, documentId: digest, pdf, strategy: 'kg', maxPages: 10 },
       expect.any(AbortSignal),
     );
+    expect(rag.indexPrivateDocument).toHaveBeenCalledTimes(1);
 
-    resolveIndexing({ pages: 3, cached: false });
+    resolveKg({ pages: 3, cached: false });
     await expect(processed).resolves.toBe(true);
-    expect(documents.markIndexed).toHaveBeenCalledWith(documentId, leaseToken, 3);
+    expect(rag.indexPrivateDocument).toHaveBeenCalledTimes(2);
+    expect(rag.indexPrivateDocument).toHaveBeenNthCalledWith(
+      2,
+      { ownerId, documentId: digest, pdf, strategy: 'vector', maxPages: 10 },
+      expect.any(AbortSignal),
+    );
+    expect(documents.markIndexed).toHaveBeenCalledWith(documentId, leaseToken, 3, ['kg', 'vector']);
     expect(documents.markIndexFailed).not.toHaveBeenCalled();
   });
 
-  it('fails durably with provider_quota_exceeded or too_many_pages instead of retrying', async () => {
+  it('fails durably on KG provider quota, page-limit or invalid page results without indexing vector', async () => {
     const provider = setup();
     provider.rag.indexPrivateDocument.mockRejectedValueOnce(new RagProviderQuotaError());
     await expect(provider.service.processNext()).resolves.toBe(true);
@@ -121,6 +133,7 @@ describe('RagIndexingService', () => {
       'provider_quota_exceeded',
     );
     expect(provider.documents.requeueIndexAfterBusy).not.toHaveBeenCalled();
+    expect(provider.rag.indexPrivateDocument).toHaveBeenCalledOnce();
 
     const pages = setup();
     pages.rag.indexPrivateDocument.mockRejectedValueOnce(new RagPageLimitError());
@@ -130,6 +143,7 @@ describe('RagIndexingService', () => {
       expect.any(String),
       'too_many_pages',
     );
+    expect(pages.rag.indexPrivateDocument).toHaveBeenCalledOnce();
 
     const overCap = setup({ RAG_MAX_PAGES: 2 });
     overCap.rag.indexPrivateDocument.mockResolvedValueOnce({ pages: 3, cached: false });
@@ -140,9 +154,10 @@ describe('RagIndexingService', () => {
       'too_many_pages',
     );
     expect(overCap.documents.markIndexed).not.toHaveBeenCalled();
+    expect(overCap.rag.indexPrivateDocument).toHaveBeenCalledOnce();
   });
 
-  it('requeues worker_busy with bounded backoff instead of failing the document', async () => {
+  it('requeues KG worker_busy with bounded backoff instead of failing the document', async () => {
     const { documents, rag, service } = setup({}, claimedRecord({ attempts: 2 }));
     rag.indexPrivateDocument.mockRejectedValueOnce(new RagBusyError());
 
@@ -157,9 +172,10 @@ describe('RagIndexingService', () => {
     expect(availableAt.getTime()).toBeGreaterThan(Date.now());
     expect(availableAt.getTime()).toBeLessThanOrEqual(Date.now() + 10_000);
     expect(documents.markIndexFailed).not.toHaveBeenCalled();
+    expect(rag.indexPrivateDocument).toHaveBeenCalledOnce();
   });
 
-  it('marks invalid sources and unexpected worker errors as safe failures', async () => {
+  it('marks invalid KG sources and unexpected KG worker errors as safe failures', async () => {
     const stale = setup();
     stale.files.getOwned.mockResolvedValueOnce({
       body: Buffer.from('%PDF-1.4\nChanged\n%%EOF'),
@@ -183,6 +199,62 @@ describe('RagIndexingService', () => {
       expect.any(String),
       'worker_unavailable',
     );
+    expect(failed.rag.indexPrivateDocument).toHaveBeenCalledOnce();
+  });
+
+  it('preserves the KG strategy when vector indexing is unavailable or returns an invalid result', async () => {
+    const unavailable = setup();
+    unavailable.rag.indexPrivateDocument
+      .mockResolvedValueOnce({ pages: 3, cached: false })
+      .mockRejectedValueOnce(new RagUnavailableError());
+    await expect(unavailable.service.processNext()).resolves.toBe(true);
+    expect(unavailable.rag.indexPrivateDocument.mock.calls.map(([input]) => input.strategy)).toEqual(['kg', 'vector']);
+    expect(unavailable.documents.markIndexed).toHaveBeenCalledWith(
+      documentId,
+      expect.any(String),
+      3,
+      ['kg'],
+    );
+    expect(unavailable.documents.markIndexFailed).not.toHaveBeenCalled();
+
+    const quota = setup();
+    quota.rag.indexPrivateDocument
+      .mockResolvedValueOnce({ pages: 3, cached: false })
+      .mockRejectedValueOnce(new RagProviderQuotaError());
+    await expect(quota.service.processNext()).resolves.toBe(true);
+    expect(quota.documents.markIndexed).toHaveBeenCalledWith(documentId, expect.any(String), 3, ['kg']);
+    expect(quota.documents.markIndexFailed).not.toHaveBeenCalled();
+
+    const mismatched = setup();
+    mismatched.rag.indexPrivateDocument
+      .mockResolvedValueOnce({ pages: 3, cached: false })
+      .mockResolvedValueOnce({ pages: 2, cached: false });
+    await expect(mismatched.service.processNext()).resolves.toBe(true);
+    expect(mismatched.documents.markIndexed).toHaveBeenCalledWith(documentId, expect.any(String), 3, ['kg']);
+    expect(mismatched.documents.markIndexFailed).not.toHaveBeenCalled();
+
+    const empty = setup();
+    empty.rag.indexPrivateDocument
+      .mockResolvedValueOnce({ pages: 3, cached: false })
+      .mockResolvedValueOnce({ pages: 0, cached: false });
+    await expect(empty.service.processNext()).resolves.toBe(true);
+    expect(empty.documents.markIndexed).toHaveBeenCalledWith(documentId, expect.any(String), 3, ['kg']);
+  });
+
+  it('requeues vector worker_busy while keeping the document pending ready', async () => {
+    const { documents, rag, service } = setup();
+    rag.indexPrivateDocument
+      .mockResolvedValueOnce({ pages: 3, cached: false })
+      .mockRejectedValueOnce(new RagBusyError());
+    await expect(service.processNext()).resolves.toBe(true);
+    expect(rag.indexPrivateDocument.mock.calls.map(([input]) => input.strategy)).toEqual(['kg', 'vector']);
+    expect(documents.requeueIndexAfterBusy).toHaveBeenCalledWith(
+      documentId,
+      expect.any(String),
+      expect.any(Date),
+    );
+    expect(documents.markIndexed).not.toHaveBeenCalled();
+    expect(documents.markIndexFailed).not.toHaveBeenCalled();
   });
 
   it('does not claim work while RAG is disabled or configured off, or when the queue is empty', async () => {
@@ -201,7 +273,7 @@ describe('RagIndexingService', () => {
     expect(empty.rag.indexPrivateDocument).not.toHaveBeenCalled();
   });
 
-  it('cancels an in-flight worker request', async () => {
+  it('cancels an in-flight KG worker request', async () => {
     let capturedSignal: AbortSignal | undefined;
     const { documents, rag, service } = setup();
     rag.indexPrivateDocument.mockImplementationOnce((_input: unknown, signal?: AbortSignal) => {
@@ -220,5 +292,6 @@ describe('RagIndexingService', () => {
       expect.any(String),
       'worker_unavailable',
     );
+    expect(rag.indexPrivateDocument).toHaveBeenCalledOnce();
   });
 });

@@ -7,6 +7,7 @@ const documentView = {
   id: 'file-1',
   name: 'synthetic.pdf',
   status: 'queued' as const,
+  readyStrategies: [],
   expiresAt: '2025-01-02T00:00:00.000Z',
   stage: null,
   processedPages: null,
@@ -27,13 +28,20 @@ function setup() {
     upload: vi.fn().mockResolvedValue(documentView),
     list: vi.fn().mockResolvedValue([documentView]),
     deleteDocument: vi.fn().mockResolvedValue(undefined),
+    crop: vi.fn().mockResolvedValue({
+      contentType: 'image/png',
+      body: Buffer.from('synthetic-png'),
+    }),
   };
   const auth = { user: vi.fn().mockResolvedValue({ id: 'owner-1' }) };
   const controller = new DocumentsController(documents as never, auth as never);
   const req = { cookies: { kg_session: 'session' } } as unknown as Request;
   const setHeader = vi.fn();
-  const res = { setHeader } as unknown as Response;
-  return { auth, controller, documents, req, res, setHeader };
+  const status = vi.fn();
+  const send = vi.fn();
+  const res = { setHeader, status, send } as unknown as Response;
+  status.mockReturnValue(res);
+  return { auth, controller, documents, req, res, setHeader, status, send };
 }
 
 const pdf = {
@@ -97,6 +105,28 @@ describe('DocumentsController', () => {
       UnauthorizedException,
     );
     expect(documents.upload).not.toHaveBeenCalled();
+  });
+
+  it('authenticates and serves owned private PNG crops with no-store caching', async () => {
+    const { auth, controller, documents, req, res, setHeader, status, send } = setup();
+
+    await expect(controller.crop('doc-id', req, '2', 'chunk-id', res)).resolves.toBeUndefined();
+    expect(auth.user).toHaveBeenCalledWith('session');
+    expect(documents.crop).toHaveBeenCalledWith('owner-1', 'doc-id', '2', 'chunk-id');
+    expect(setHeader).toHaveBeenCalledWith('Cache-Control', 'private, no-store');
+    expect(setHeader).toHaveBeenCalledWith('Content-Type', 'image/png');
+    expect(status).toHaveBeenCalledWith(200);
+    expect(send).toHaveBeenCalledWith(Buffer.from('synthetic-png'));
+  });
+
+  it('does not serve a crop before authentication', async () => {
+    const { auth, controller, documents, req, res } = setup();
+    auth.user.mockRejectedValueOnce(new UnauthorizedException());
+
+    await expect(controller.crop('doc-id', req, '1', 'chunk', res)).rejects.toBeInstanceOf(
+      UnauthorizedException,
+    );
+    expect(documents.crop).not.toHaveBeenCalled();
   });
 
   it('deletes an owned document behind authentication', async () => {

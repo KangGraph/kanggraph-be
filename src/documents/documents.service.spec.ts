@@ -13,6 +13,7 @@ import {
   RagBusyError,
   RagPageLimitError,
   RagProviderQuotaError,
+  RagUnavailableError,
   RagWorkerDocumentMissingError,
 } from './rag-client.service.js';
 import { DocumentsService } from './documents.service.js';
@@ -103,8 +104,11 @@ function setup(initialRecords: RagDocument[] = [record(firstId, firstPdf)]) {
     isConfigured: vi.fn().mockReturnValue(true),
     indexPrivateDocument: vi.fn(),
     askPrivateDocuments: vi.fn(async ({ documentIds }: { documentIds: string[] }) => groundedAnswer(documentIds)),
+    openPrivateAsk: vi.fn(),
+    cropPrivateDocument: vi.fn().mockResolvedValue(Buffer.from('synthetic-png')),
     indexProgress: vi.fn().mockResolvedValue(undefined),
   };
+  const lockReleases: Array<ReturnType<typeof vi.fn>> = [];
   const repository = {
     findOwned: vi.fn(async (owner: string, id: string) =>
       records.find((item) => item.id === id && item.userId === owner),
@@ -116,6 +120,11 @@ function setup(initialRecords: RagDocument[] = [record(firstId, firstPdf)]) {
       records.filter((item) => item.userId === owner),
     ),
     withPrefixLocks: vi.fn(async (_prefixes: unknown, work: () => Promise<unknown>) => work()),
+    acquirePrefixLocks: vi.fn(async () => {
+      const release = vi.fn().mockResolvedValue(undefined);
+      lockReleases.push(release);
+      return { release };
+    }),
     beginDocumentDelete: vi.fn(async (owner: string, id: string) => {
       const current = records.find((item) => item.id === id && item.userId === owner);
       if (!current || !['queued', 'indexing', 'ready', 'failed'].includes(current.status)) {
@@ -156,6 +165,7 @@ function setup(initialRecords: RagDocument[] = [record(firstId, firstPdf)]) {
     indexer,
     cleanup,
     records,
+    lockReleases,
     service,
   };
 }
@@ -187,6 +197,7 @@ describe('DocumentsService', () => {
         id: firstId,
         name: 'report.pdf',
         status: 'queued',
+        readyStrategies: [],
         expiresAt: '2025-01-02T00:00:00.000Z',
         stage: null,
         processedPages: null,
@@ -278,6 +289,7 @@ describe('DocumentsService', () => {
         id: firstId,
         name: 'report.pdf',
         status: 'queued',
+        readyStrategies: [],
         expiresAt: records[0]!.expiresAt.toISOString(),
         stage: null,
         processedPages: null,
@@ -288,6 +300,7 @@ describe('DocumentsService', () => {
         id: secondId,
         name: 'report.pdf',
         status: 'indexing',
+        readyStrategies: [],
         expiresAt: records[1]!.expiresAt.toISOString(),
         stage: 'embed',
         processedPages: 1,
@@ -298,6 +311,7 @@ describe('DocumentsService', () => {
         id: firstId,
         name: 'report.pdf',
         status: 'ready',
+        readyStrategies: ['kg'],
         expiresAt: records[2]!.expiresAt.toISOString(),
         stage: null,
         processedPages: 2,
@@ -308,6 +322,7 @@ describe('DocumentsService', () => {
         id: secondId,
         name: 'report.pdf',
         status: 'failed',
+        readyStrategies: [],
         expiresAt: records[3]!.expiresAt.toISOString(),
         stage: null,
         processedPages: 1,
@@ -368,7 +383,7 @@ describe('DocumentsService', () => {
 
     await expect(service.ask(ownerId, firstId, ' What does it say? ', true)).resolves.toEqual({
       answer: 'The synthetic source states this clearly.',
-      citations: [{ documentId: firstId, page: 1 }],
+      citations: [{ documentId: firstId, page: 1, chunkId: `${sha(firstPdf).slice(0, 12)}-p1-0` }],
     });
 
     expect(rag.indexPrivateDocument).not.toHaveBeenCalled();
@@ -376,6 +391,7 @@ describe('DocumentsService', () => {
       ownerId,
       documentIds: [sha(firstPdf)],
       question: 'What does it say?',
+      strategy: 'kg',
     });
     expect(records[0]!.status).toBe('ready');
     expect(records[0]!.expiresAt).toBe(expiresAt);
@@ -407,7 +423,7 @@ describe('DocumentsService', () => {
 
     await expect(service.askMany(ownerId, [firstId, duplicateId], 'Question', true)).resolves.toEqual({
       answer: 'The synthetic source states this clearly.',
-      citations: [{ documentId: firstId, page: 1 }],
+      citations: [{ documentId: firstId, page: 1, chunkId: `${sha(firstPdf).slice(0, 12)}-p1-0` }],
     });
 
     expect(repository.withPrefixLocks).toHaveBeenCalledWith(
@@ -423,6 +439,7 @@ describe('DocumentsService', () => {
       ownerId,
       documentIds: [sha(firstPdf)],
       question: 'Question',
+      strategy: 'kg',
     });
   });
 
@@ -433,8 +450,8 @@ describe('DocumentsService', () => {
     await expect(service.askMany(ownerId, [firstId, secondId], 'Question', true)).resolves.toEqual({
       answer: 'The synthetic source states this clearly.',
       citations: [
-        { documentId: firstId, page: 1 },
-        { documentId: secondId, page: 1 },
+        { documentId: firstId, page: 1, chunkId: `${sha(firstPdf).slice(0, 12)}-p1-0` },
+        { documentId: secondId, page: 1, chunkId: `${sha(secondPdf).slice(0, 12)}-p1-0` },
       ],
     });
     expect(rag.indexPrivateDocument).not.toHaveBeenCalled();
@@ -442,6 +459,7 @@ describe('DocumentsService', () => {
       ownerId,
       documentIds: [sha(firstPdf), sha(secondPdf)],
       question: 'Question',
+      strategy: 'kg',
     });
   });
 
@@ -506,5 +524,157 @@ describe('DocumentsService', () => {
     repository.findManyOwned.mockResolvedValueOnce([]);
     await expect(service.ask(ownerId, firstId, 'Question', true)).rejects.toBeInstanceOf(NotFoundException);
     expect(rag.askPrivateDocuments).not.toHaveBeenCalled();
+  });
+
+  it('authorizes ready retrieval strategies and keeps legacy ready records KG-only', async () => {
+    const legacy = record(firstId, firstPdf);
+    const vectorReady = record(secondId, secondPdf, { readyStrategies: ['vector', 'kg'] });
+    const { rag, service } = setup([legacy, vectorReady]);
+
+    const listed = await service.list(ownerId);
+    expect(listed.find((item) => item.id === firstId)?.readyStrategies).toEqual(['kg']);
+    expect(listed.find((item) => item.id === secondId)?.readyStrategies).toEqual(['kg', 'vector']);
+
+    const denied = await service.ask(ownerId, firstId, 'Question', true, 'vector').catch((error) => error);
+    expect(denied).toBeInstanceOf(HttpException);
+    expect((denied as HttpException).getStatus()).toBe(409);
+    expect(rag.askPrivateDocuments).not.toHaveBeenCalled();
+
+    rag.askPrivateDocuments.mockImplementationOnce(async ({ documentIds }: { documentIds: string[] }) =>
+      groundedAnswer(documentIds),
+    );
+    await expect(service.ask(ownerId, secondId, 'Question', true, 'vector')).resolves.toEqual({
+      answer: 'The synthetic source states this clearly.',
+      citations: [{ documentId: secondId, page: 1, chunkId: `${sha(secondPdf).slice(0, 12)}-p1-0` }],
+    });
+    expect(rag.askPrivateDocuments).toHaveBeenLastCalledWith({
+      ownerId,
+      documentIds: [sha(secondPdf)],
+      question: 'Question',
+      strategy: 'vector',
+    });
+    await expect(service.ask(ownerId, firstId, 'Question', true, 'hybrid' as never)).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('streams mapped retrieval, delta, and terminal events while holding and releasing prefix locks', async () => {
+    const ready = record(firstId, firstPdf, { readyStrategies: ['kg', 'vector'] });
+    const { rag, repository, lockReleases, service } = setup([ready]);
+    const hash = sha(firstPdf);
+    const chunkId = `${hash.slice(0, 12)}-p1-0`;
+    const cancel = vi.fn();
+    rag.openPrivateAsk.mockResolvedValueOnce({
+      cancel,
+      events: (async function* () {
+        yield { type: 'retrieval', sources: [{ documentId: hash, page: 1, chunkId }] };
+        yield { type: 'delta', text: 'Hel' };
+        yield { type: 'delta', text: 'lo' };
+        yield { type: 'answer', answer: { answer: 'Hello', citations: [{ documentId: hash, page: 1, chunkId }] } };
+      })(),
+    });
+
+    const session = await service.openAskMany(ownerId, [firstId], 'Question', true, 'vector');
+    expect(repository.acquirePrefixLocks).toHaveBeenCalledWith([{ userId: ownerId, contentSha256: hash }]);
+    expect(lockReleases[0]).not.toHaveBeenCalled();
+    expect(rag.openPrivateAsk).toHaveBeenCalledWith(
+      { ownerId, documentIds: [hash], question: 'Question', strategy: 'vector' },
+      expect.any(AbortSignal),
+    );
+
+    const events: unknown[] = [];
+    for await (const event of session.events) events.push(event);
+    expect(events).toEqual([
+      { type: 'retrieval', sources: [{ documentId: firstId, page: 1, chunkId }] },
+      { type: 'delta', text: 'Hel' },
+      { type: 'delta', text: 'lo' },
+      { type: 'answer', answer: { answer: 'Hello', citations: [{ documentId: firstId, page: 1, chunkId }] } },
+    ]);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(lockReleases[0]).toHaveBeenCalledOnce();
+    await session.close();
+    expect(lockReleases[0]).toHaveBeenCalledOnce();
+  });
+
+  it('releases locks and rejects streamed citations outside the document page bound', async () => {
+    const ready = record(firstId, firstPdf);
+    const { rag, lockReleases, service } = setup([ready]);
+    const hash = sha(firstPdf);
+    rag.openPrivateAsk.mockResolvedValueOnce({
+      cancel: vi.fn(),
+      events: (async function* () {
+        yield {
+          type: 'retrieval',
+          sources: [{ documentId: hash, page: 2, chunkId: `${hash.slice(0, 12)}-p2-0` }],
+        };
+      })(),
+    });
+    const session = await service.openAskMany(ownerId, [firstId], 'Question', true);
+
+    await expect(
+      (async () => {
+        for await (const _event of session.events) {
+          // consume the invalid stream
+        }
+      })(),
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
+    expect(lockReleases[0]).toHaveBeenCalledOnce();
+  });
+
+  it('serves owned ready crops and validates page and chunk references before contacting the worker', async () => {
+    const { rag, service } = setup([record(firstId, firstPdf)]);
+    const hash = sha(firstPdf);
+    const chunkId = `${hash.slice(0, 12)}-p1-0`;
+
+    await expect(service.crop(ownerId, firstId, '1', chunkId)).resolves.toEqual({
+      contentType: 'image/png',
+      body: Buffer.from('synthetic-png'),
+    });
+    expect(rag.cropPrivateDocument).toHaveBeenCalledWith({
+      ownerId,
+      documentId: hash,
+      page: 1,
+      chunkId,
+    });
+
+    for (const [page, chunk] of [
+      ['0', chunkId],
+      ['01', chunkId],
+      ['1.5', chunkId],
+      ['x', chunkId],
+      ['2', `${hash.slice(0, 12)}-p2-0`],
+      ['1', 'bad'],
+      ['1', `${hash.slice(0, 12)}-p1-01`],
+      ['1', `${'b'.repeat(12)}-p1-0`],
+      ['1', `${hash.slice(0, 12)}-p2-0`],
+    ] as const) {
+      await expect(service.crop(ownerId, firstId, page, chunk)).rejects.toBeInstanceOf(BadRequestException);
+    }
+    await expect(service.crop(ownerId, 'bad-id', '1', chunkId)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.crop('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', firstId, '1', chunkId)).rejects.toBeInstanceOf(NotFoundException);
+    expect(rag.cropPrivateDocument).toHaveBeenCalledOnce();
+
+    rag.cropPrivateDocument.mockRejectedValueOnce(new RagBusyError());
+    const busy = await service.crop(ownerId, firstId, '1', chunkId).catch((error) => error);
+    expect(busy).toBeInstanceOf(HttpException);
+    expect((busy as HttpException).getStatus()).toBe(429);
+    rag.cropPrivateDocument.mockRejectedValueOnce(new RagUnavailableError());
+    await expect(service.crop(ownerId, firstId, '1', chunkId)).rejects.toBeInstanceOf(ServiceUnavailableException);
+  });
+
+  it('denies crops for non-ready, expired, failed, and queued documents without worker calls', async () => {
+    const chunkId = `${sha(firstPdf).slice(0, 12)}-p1-0`;
+    const cases: Array<[string, Partial<RagDocument>, number]> = [
+      ['queued', { status: 'queued', stage: 'queued' }, 429],
+      ['indexing', { status: 'indexing', stage: 'parse' }, 429],
+      ['failed', { status: 'failed', stage: 'failed' }, 409],
+      ['expired', { expiresAt: new Date(Date.now() - 1000) }, 410],
+      ['deleting', { status: 'deleting', stage: 'deleting' }, 410],
+    ];
+    for (const [label, options, status] of cases) {
+      const { rag, service } = setup([record(firstId, firstPdf, options)]);
+      const error = await service.crop(ownerId, firstId, '1', chunkId).catch((failure) => failure);
+      expect(error, label).toBeInstanceOf(HttpException);
+      expect((error as HttpException).getStatus(), label).toBe(status);
+      expect(rag.cropPrivateDocument, label).not.toHaveBeenCalled();
+    }
   });
 });

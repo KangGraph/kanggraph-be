@@ -12,6 +12,7 @@ import {
   RagClient,
   RagPageLimitError,
   RagProviderQuotaError,
+  type RagStrategy,
 } from './rag-client.service.js';
 import {
   RagDocumentsRepository,
@@ -101,7 +102,6 @@ export class RagIndexingService implements OnApplicationBootstrap, OnApplication
   private async processClaimed(document: RagDocument, leaseToken: string) {
     const controller = new AbortController();
     this.activeJobs.set(document.id, { controller, leaseToken });
-    let polling: Promise<void> | undefined;
     try {
       let file: Awaited<ReturnType<FilesService['getOwned']>>;
       try {
@@ -115,39 +115,22 @@ export class RagIndexingService implements OnApplicationBootstrap, OnApplication
         return;
       }
 
-      let indexing: Promise<{ pages: number; cached: boolean }>;
+      let kgPages: number;
       try {
-        indexing = Promise.resolve(
-          this.rag.indexPrivateDocument(
-            {
-              ownerId: document.userId,
-              documentId: document.contentSha256,
-              pdf: file.body,
-              maxPages: this.maxPages,
-            },
-            controller.signal,
-          ),
-        );
-      } catch {
-        await this.failIndexing(document, leaseToken, 'worker_unavailable');
-        return;
-      }
-      polling = this.pollProgress(document, leaseToken, controller.signal);
-
-      let result: { pages: number; cached: boolean };
-      try {
-        result = await indexing;
+        const kg = await this.runIndexPhase(document, leaseToken, file.body, 'kg', controller.signal);
+        if (!kg || !Number.isInteger(kg.pages) || kg.pages < 1) {
+          await this.failIndexing(document, leaseToken, 'worker_unavailable');
+          return;
+        }
+        if (kg.pages > this.maxPages) {
+          await this.failIndexing(document, leaseToken, 'too_many_pages');
+          return;
+        }
+        kgPages = kg.pages;
       } catch (error) {
         if (controller.signal.aborted && this.stopped) return;
         if (error instanceof RagBusyError) {
-          const attempts = Math.max(document.attempts ?? 1, 1);
-          const delayMs = Math.min(
-            retryMaxDelayMs,
-            retryBaseDelayMs * 2 ** Math.min(attempts, 5),
-          );
-          await this.documents
-            .requeueIndexAfterBusy(document.id, leaseToken, new Date(Date.now() + delayMs))
-            .catch(() => undefined);
+          await this.requeueAfterBusy(document, leaseToken);
         } else if (error instanceof RagProviderQuotaError) {
           await this.failIndexing(document, leaseToken, 'provider_quota_exceeded');
         } else if (error instanceof RagPageLimitError) {
@@ -158,25 +141,83 @@ export class RagIndexingService implements OnApplicationBootstrap, OnApplication
         return;
       }
 
-      controller.abort();
-      await polling.catch(() => undefined);
-      polling = undefined;
-      if (!result || !Number.isInteger(result.pages) || result.pages < 1) {
-        await this.failIndexing(document, leaseToken, 'worker_unavailable');
-      } else if (result.pages > this.maxPages) {
-        await this.failIndexing(document, leaseToken, 'too_many_pages');
-      } else {
+      try {
+        const vector = await this.runIndexPhase(document, leaseToken, file.body, 'vector', controller.signal);
+        if (
+          vector &&
+          Number.isInteger(vector.pages) &&
+          vector.pages === kgPages &&
+          vector.pages <= this.maxPages
+        ) {
+          await this.documents
+            .markIndexed(document.id, leaseToken, kgPages, ['kg', 'vector'])
+            .catch(() => undefined);
+        } else {
+          await this.documents
+            .markIndexed(document.id, leaseToken, kgPages, ['kg'])
+            .catch(() => undefined);
+        }
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (error instanceof RagBusyError) {
+          await this.requeueAfterBusy(document, leaseToken);
+          return;
+        }
         await this.documents
-          .markIndexed(document.id, leaseToken, result.pages)
+          .markIndexed(document.id, leaseToken, kgPages, ['kg'])
           .catch(() => undefined);
       }
     } finally {
       controller.abort();
-      if (polling) await polling.catch(() => undefined);
       if (this.activeJobs.get(document.id)?.controller === controller) {
         this.activeJobs.delete(document.id);
       }
     }
+  }
+
+  private async runIndexPhase(
+    document: RagDocument,
+    leaseToken: string,
+    pdf: Buffer,
+    strategy: RagStrategy,
+    signal: AbortSignal,
+  ): Promise<{ pages: number; cached: boolean }> {
+    const phase = new AbortController();
+    const abortPhase = () => phase.abort();
+    if (signal.aborted) phase.abort();
+    else signal.addEventListener('abort', abortPhase, { once: true });
+    let polling: Promise<void> | undefined;
+    try {
+      const indexing = Promise.resolve(
+        this.rag.indexPrivateDocument(
+          {
+            ownerId: document.userId,
+            documentId: document.contentSha256,
+            pdf,
+            strategy,
+            maxPages: this.maxPages,
+          },
+          phase.signal,
+        ),
+      );
+      polling = this.pollProgress(document, leaseToken, phase.signal);
+      return await indexing;
+    } finally {
+      phase.abort();
+      signal.removeEventListener('abort', abortPhase);
+      if (polling) await polling.catch(() => undefined);
+    }
+  }
+
+  private async requeueAfterBusy(document: RagDocument, leaseToken: string) {
+    const attempts = Math.max(document.attempts ?? 1, 1);
+    const delayMs = Math.min(
+      retryMaxDelayMs,
+      retryBaseDelayMs * 2 ** Math.min(attempts, 5),
+    );
+    await this.documents
+      .requeueIndexAfterBusy(document.id, leaseToken, new Date(Date.now() + delayMs))
+      .catch(() => undefined);
   }
 
   private async pollProgress(
