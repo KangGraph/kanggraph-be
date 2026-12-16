@@ -15,7 +15,23 @@ export function validateEnvironment(env: Record<string, unknown>) {
       PORT: z.coerce.number().int().positive().default(3001),
       AUTH_SECRET: z.string().min(32),
       AI_API_KEY: z.string().min(1),
+      CHAT_RATE_LIMIT_MAX_REQUESTS: z.coerce
+        .number()
+        .int()
+        .positive()
+        .max(1000)
+        .default(10),
+      CHAT_RATE_LIMIT_WINDOW_SECONDS: z.coerce
+        .number()
+        .int()
+        .min(1)
+        .max(3600)
+        .default(60),
       RAG_ENABLED: z
+        .enum(['true', 'false'])
+        .default('false')
+        .transform((value) => value === 'true'),
+      RAG_PROVIDER_CAPS_ACKNOWLEDGED: z
         .enum(['true', 'false'])
         .default('false')
         .transform((value) => value === 'true'),
@@ -52,6 +68,29 @@ export function validateEnvironment(env: Record<string, unknown>) {
       RAG_ARTIFACT_S3_REGION: optionalEnvironmentString,
     })
     .superRefine((settings, context) => {
+      if (env.NODE_ENV === 'production' && settings.RAG_ENABLED) {
+        if (!settings.RAG_PROVIDER_CAPS_ACKNOWLEDGED) {
+          context.addIssue({
+            code: 'custom',
+            path: ['RAG_PROVIDER_CAPS_ACKNOWLEDGED'],
+            message: 'Production document RAG requires explicit acknowledgement of provider caps',
+          });
+        }
+        if (!settings.RAG_ARTIFACT_SWEEP_ENABLED) {
+          context.addIssue({
+            code: 'custom',
+            path: ['RAG_ARTIFACT_SWEEP_ENABLED'],
+            message: 'Production document RAG requires dedicated worker artifact cleanup',
+          });
+        }
+        if (settings.RAG_RETENTION_HOURS > 24) {
+          context.addIssue({
+            code: 'custom',
+            path: ['RAG_RETENTION_HOURS'],
+            message: 'Production document RAG requires expiry within 24 hours',
+          });
+        }
+      }
       if (!settings.RAG_ARTIFACT_SWEEP_ENABLED) return;
       const required = [
         'RAG_ARTIFACT_S3_ENDPOINT_URL',

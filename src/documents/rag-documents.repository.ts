@@ -218,7 +218,16 @@ export class RagDocumentsRepository {
     const { rowCount } = await this.db.query(
       `UPDATE rag_documents
        SET status = 'deleting', stage = 'deleting', error = NULL,
-           lease_token = NULL, lease_expires_at = NULL, cleanup_after = NULL, updated_at = now()
+           lease_token = NULL,
+           cleanup_after = CASE
+             WHEN status = 'indexing' AND lease_expires_at > now() THEN lease_expires_at
+             ELSE NULL
+           END,
+           lease_expires_at = CASE
+             WHEN status = 'indexing' AND lease_expires_at > now() THEN lease_expires_at
+             ELSE NULL
+           END,
+           updated_at = now()
        WHERE id = $1 AND user_id = $2 AND managed_by = $3
          AND status IN ('queued', 'indexing', 'ready', 'failed') AND expires_at > now()`,
       [id, userId, PRIVATE_WORKER_MANAGED_BY],
@@ -234,9 +243,11 @@ export class RagDocumentsRepository {
          AND (
            (expires_at <= now()
              AND status IN ('uploading', 'queued', 'indexing', 'ready', 'failed', 'deleting')
-             AND (status <> 'indexing' OR lease_expires_at IS NULL OR lease_expires_at <= now())
+             AND (status NOT IN ('indexing', 'deleting') OR lease_expires_at IS NULL OR lease_expires_at <= now())
              AND (status <> 'deleting' OR cleanup_after IS NULL OR cleanup_after <= now()))
-           OR (status = 'deleting' AND (cleanup_after IS NULL OR cleanup_after <= now()))
+           OR (status = 'deleting'
+             AND (cleanup_after IS NULL OR cleanup_after <= now())
+             AND (lease_expires_at IS NULL OR lease_expires_at <= now()))
          )
        ORDER BY user_id, content_sha256 LIMIT $2`,
       [PRIVATE_WORKER_MANAGED_BY, limit],
@@ -262,7 +273,7 @@ export class RagDocumentsRepository {
          WHERE managed_by = $1 AND user_id = $2 AND content_sha256 = $3
            AND (
              (status IN ('uploading', 'queued', 'indexing', 'ready', 'failed') AND expires_at > now())
-             OR (status = 'indexing' AND lease_expires_at > now())
+             OR (status IN ('indexing', 'deleting') AND lease_expires_at > now())
            )
        ) AS present`,
       [PRIVATE_WORKER_MANAGED_BY, userId, sha256],
@@ -280,7 +291,7 @@ export class RagDocumentsRepository {
            (expires_at <= now() AND status IN ('uploading', 'queued', 'indexing', 'ready', 'failed', 'deleting'))
            OR status = 'deleting'
          )
-         AND (status <> 'indexing' OR lease_expires_at IS NULL OR lease_expires_at <= now())
+         AND (status NOT IN ('indexing', 'deleting') OR lease_expires_at IS NULL OR lease_expires_at <= now())
          AND (status <> 'deleting' OR cleanup_after IS NULL OR cleanup_after <= now())`,
       [PRIVATE_WORKER_MANAGED_BY, userId, sha256, retryAt],
     );

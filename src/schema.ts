@@ -57,6 +57,14 @@ export const artifactVersions = pgTable('artifact_versions', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
+export const chatRateLimits = pgTable('chat_rate_limits', {
+  userId: uuid('user_id').primaryKey().references(() => users.id, { onDelete: 'cascade' }),
+  windowStartedAt: timestamp('window_started_at', { withTimezone: true }).defaultNow().notNull(),
+  requestCount: integer('request_count').notNull().default(0),
+}, (table) => [
+  check('chat_rate_limits_request_count_check', sql`${table.requestCount} >= 0`),
+]);
+
 export const files = pgTable('files', {
   id: uuid('id').defaultRandom().primaryKey(),
   userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),

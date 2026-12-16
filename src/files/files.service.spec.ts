@@ -262,10 +262,69 @@ describe('FilesService RAG storage', () => {
       NotFoundException,
     );
     expect(db.query).toHaveBeenCalledWith(
-      expect.stringContaining('WHERE id=$1 AND user_id=$2'),
+      expect.stringContaining('WHERE f.id=$1 AND f.user_id=$2'),
       [fileId, 'other-owner'],
     );
+    expect(db.query.mock.calls[0]![0]).toContain('LEFT JOIN rag_documents d');
     expect(storage.send).not.toHaveBeenCalled();
+  });
+
+  it('denies expired or deleted document sources through the ordinary file route without reading storage', async () => {
+    for (const row of [
+      {
+        filename: 'report.pdf',
+        mimeType: 'application/pdf',
+        size: 21,
+        path: fileId,
+        ragDocumentId: fileId,
+        ragAccessible: false,
+      },
+      {
+        filename: 'report.pdf',
+        mimeType: 'application/pdf',
+        size: 21,
+        path: fileId,
+        ragDocumentId: fileId,
+        ragAccessible: null,
+      },
+    ]) {
+      const { db, files, storage } = setup();
+      db.query.mockResolvedValueOnce({ rows: [row] });
+
+      await expect(files.getOwned(ownerId, fileId)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      expect(storage.send).not.toHaveBeenCalled();
+    }
+  });
+
+  it('serves active document sources and ordinary files when no document row exists', async () => {
+    for (const extra of [
+      { ragDocumentId: null, ragAccessible: null },
+      { ragDocumentId: fileId, ragAccessible: true },
+    ]) {
+      const { db, files, storage } = setup();
+      db.query.mockResolvedValueOnce({
+        rows: [
+          {
+            filename: 'report.pdf',
+            mimeType: 'application/pdf',
+            size: 21,
+            path: fileId,
+            ...extra,
+          },
+        ],
+      });
+      storage.send.mockResolvedValueOnce({
+        Body: { transformToByteArray: async () => Buffer.from('%PDF-1.4\n%%EOF') },
+      });
+
+      await expect(files.getOwned(ownerId, fileId)).resolves.toMatchObject({
+        name: 'report.pdf',
+        type: 'application/pdf',
+        size: 21,
+      });
+    }
   });
 
   it('returns the file size needed for RAG limits after owner-scoped lookup', async () => {
