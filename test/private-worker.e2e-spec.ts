@@ -211,7 +211,7 @@ suite('Private worker backend integration', () => {
       }
       if (path === '/v1/ask') {
         const documentIds = requestBody.document_ids as string[];
-        const strategy = requestBody.strategy === 'vector' ? 'vector' : 'kg';
+        const strategy = requestBody.strategy === 'hybrid' ? 'hybrid' : requestBody.strategy === 'vector' ? 'vector' : 'kg';
         const answer = 'Synthetic evidence says the answer is 42.';
         const citations = documentIds.map((documentId) => ({
           document_id: documentId,
@@ -369,7 +369,7 @@ suite('Private worker backend integration', () => {
       chatId: string,
       documentIds: string[],
       consent = true,
-      ragStrategy?: 'kg' | 'vector',
+      ragStrategy?: 'kg' | 'vector' | 'hybrid',
     ) => agent.post(`/api/v1/chats/${chatId}/stream`).send({
       messages: [{ id: randomUUID(), role: 'user', parts: [{ type: 'text', text: 'What does the synthetic source say?' }] }],
       modelId: 'synthetic-model',
@@ -420,7 +420,7 @@ suite('Private worker backend integration', () => {
       totalPages: 1,
       processedPages: 1,
       errorCode: null,
-      readyStrategies: ['kg', 'vector'],
+      readyStrategies: ['kg', 'vector', 'hybrid'],
     });
 
     const indexRequests = workerRequests.filter(
@@ -493,6 +493,15 @@ suite('Private worker backend integration', () => {
       owner_id: ownerUserId,
       document_ids: [digest],
       strategy: 'vector',
+      stream: true,
+    });
+
+    const hybridAnswer = await stream(owner, ownerChatId, [uploaded.id], true, 'hybrid').expect(200);
+    expect(uiStreamChunks(hybridAnswer.text).filter((chunk) => chunk.type === 'error')).toHaveLength(0);
+    expect(workerRequests.filter(({ path }) => path === '/v1/ask').at(-1)?.body).toMatchObject({
+      owner_id: ownerUserId,
+      document_ids: [digest],
+      strategy: 'hybrid',
       stream: true,
     });
 

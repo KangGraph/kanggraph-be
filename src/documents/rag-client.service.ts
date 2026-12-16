@@ -7,6 +7,7 @@ import { MAX_RAG_INDEX_BYTES } from '../files/files.service.js';
 import type { RagStrategy } from './rag-documents.repository.js';
 
 export type { RagStrategy };
+export type RagAskStrategy = RagStrategy | 'hybrid';
 
 const fingerprintSchema = z.strictObject({
   fingerprint: z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/),
@@ -62,7 +63,7 @@ const deltaEventSchema = z.strictObject({
 const answerEventSchema = z.strictObject({
   type: z.literal('answer'),
   data: z.strictObject({
-    strategy: z.enum(['kg', 'vector']),
+    strategy: z.enum(['kg', 'vector', 'hybrid']),
     document_ids: z.array(documentIdSchema).min(1).max(32),
     answer: z.string().min(1).max(32_000),
     citations: z.array(privateCitationSchema).max(5000),
@@ -210,9 +211,17 @@ export class RagClient {
     return signal ? AbortSignal.any([signal, timeout]) : timeout;
   }
 
-  private parseStrategy(value: RagStrategy | undefined): RagStrategy {
+  private parseIndexStrategy(value: RagStrategy | undefined): RagStrategy {
     const strategy = value ?? 'kg';
     if (strategy !== 'kg' && strategy !== 'vector') throw new RagUnavailableError();
+    return strategy;
+  }
+
+  private parseAskStrategy(value: RagAskStrategy | undefined): RagAskStrategy {
+    const strategy = value ?? 'kg';
+    if (strategy !== 'kg' && strategy !== 'vector' && strategy !== 'hybrid') {
+      throw new RagUnavailableError();
+    }
     return strategy;
   }
 
@@ -226,7 +235,7 @@ export class RagClient {
     },
     signal?: AbortSignal,
   ) {
-    const strategy = this.parseStrategy(input.strategy);
+    const strategy = this.parseIndexStrategy(input.strategy);
     if (
       !z.string().uuid().safeParse(input.ownerId).success ||
       !documentIdSchema.safeParse(input.documentId).success ||
@@ -350,7 +359,7 @@ export class RagClient {
   private validateAnswer(
     data: z.infer<typeof answerEventSchema>['data'],
     documentIds: string[],
-    strategy: RagStrategy,
+    strategy: RagAskStrategy,
   ): RagPrivateAnswer {
     if (
       data.strategy !== strategy ||
@@ -373,11 +382,11 @@ export class RagClient {
       ownerId: string;
       documentIds: string[];
       question: string;
-      strategy?: RagStrategy;
+      strategy?: RagAskStrategy;
     },
     signal?: AbortSignal,
   ): Promise<RagPrivateAskStream> {
-    const strategy = this.parseStrategy(input.strategy);
+    const strategy = this.parseAskStrategy(input.strategy);
     if (
       !z.string().uuid().safeParse(input.ownerId).success ||
       input.documentIds.length < 1 ||
@@ -435,7 +444,7 @@ export class RagClient {
   private async *readPrivateAskEvents(
     response: IncomingMessage,
     documentIds: string[],
-    strategy: RagStrategy,
+    strategy: RagAskStrategy,
     isCancelled: () => boolean,
   ): AsyncGenerator<RagPrivateAskEvent> {
     let totalBytes = 0;
@@ -520,7 +529,7 @@ export class RagClient {
       ownerId: string;
       documentIds: string[];
       question: string;
-      strategy?: RagStrategy;
+      strategy?: RagAskStrategy;
     },
     signal?: AbortSignal,
     handlers?: RagAskHandlers,

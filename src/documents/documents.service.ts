@@ -14,7 +14,7 @@ import { ConfigService } from '@nestjs/config';
 import { createHash } from 'node:crypto';
 import type { UploadedFile } from '../files/files.service.js';
 import { FilesService } from '../files/files.service.js';
-import { RagBusyError, RagClient, RagPageLimitError, RagProviderQuotaError, RagUnavailableError, RagWorkerDocumentExpiredError, RagWorkerDocumentMissingError, type RagPrivateAnswer, type RagPrivateCitation, type RagStrategy } from './rag-client.service.js';
+import { RagBusyError, RagClient, RagPageLimitError, RagProviderQuotaError, RagUnavailableError, RagWorkerDocumentExpiredError, RagWorkerDocumentMissingError, type RagAskStrategy, type RagPrivateAnswer, type RagPrivateCitation, type RagStrategy } from './rag-client.service.js';
 import { RagArtifactExpiryService } from './rag-artifact-expiry.service.js';
 import {
   RagDocumentBusyError,
@@ -54,7 +54,7 @@ export type DocumentView = {
   id: string;
   name: string;
   status: DocumentStatus;
-  readyStrategies: RagStrategy[];
+  readyStrategies: RagAskStrategy[];
   expiresAt: string;
   stage: string | null;
   processedPages: number | null;
@@ -197,7 +197,7 @@ export class DocumentsService {
     id: string,
     question: string,
     consent: boolean,
-    strategy: RagStrategy = 'kg',
+    strategy: RagAskStrategy = 'kg',
   ): Promise<DocumentAnswer> {
     return this.askMany(userId, [id], question, consent, strategy);
   }
@@ -207,7 +207,7 @@ export class DocumentsService {
     ids: string[],
     question: string,
     consent: boolean,
-    strategy: RagStrategy = 'kg',
+    strategy: RagAskStrategy = 'kg',
   ): Promise<DocumentAnswer> {
     this.validateAskRequest(ids, question, consent);
     this.normalizeStrategy(strategy);
@@ -242,7 +242,7 @@ export class DocumentsService {
     ids: string[],
     question: string,
     consent: boolean,
-    strategy: RagStrategy = 'kg',
+    strategy: RagAskStrategy = 'kg',
   ): Promise<DocumentAskStream> {
     this.validateAskRequest(ids, question, consent);
     const normalizedStrategy = this.normalizeStrategy(strategy);
@@ -351,14 +351,14 @@ export class DocumentsService {
     }
   }
 
-  private normalizeStrategy(strategy: RagStrategy): RagStrategy {
-    if (strategy !== 'kg' && strategy !== 'vector') {
+  private normalizeStrategy(strategy: RagAskStrategy): RagAskStrategy {
+    if (strategy !== 'kg' && strategy !== 'vector' && strategy !== 'hybrid') {
       throw new BadRequestException('Unsupported document retrieval strategy');
     }
     return strategy;
   }
 
-  private async askWithLockedDocuments(userId: string, ids: string[], question: string, strategy: RagStrategy) {
+  private async askWithLockedDocuments(userId: string, ids: string[], question: string, strategy: RagAskStrategy) {
     let records: RagDocument[];
     try {
       records = await this.documents.findManyOwned(userId, ids);
@@ -438,7 +438,7 @@ export class DocumentsService {
     );
   }
 
-  private assertAskEligibleRecord(userId: string, record: RagDocument, strategy: RagStrategy = 'kg') {
+  private assertAskEligibleRecord(userId: string, record: RagDocument, strategy: RagAskStrategy = 'kg') {
     if (
       record.userId !== userId ||
       record.managedBy !== 'private_worker' ||
@@ -610,7 +610,7 @@ function mapCitationsToDocuments(
   });
 }
 
-function readyStrategiesForRecord(record: RagDocument): RagStrategy[] {
+function readyStrategiesForRecord(record: RagDocument): RagAskStrategy[] {
   const raw = record.readyStrategies;
   if (raw === undefined || raw === null) return record.status === 'ready' ? ['kg'] : [];
   if (!Array.isArray(raw)) return [];
@@ -621,6 +621,7 @@ function readyStrategiesForRecord(record: RagDocument): RagStrategy[] {
   return [
     ...(present.has('kg') ? (['kg'] as const) : []),
     ...(present.has('vector') ? (['vector'] as const) : []),
+    ...(present.has('kg') && present.has('vector') ? (['hybrid'] as const) : []),
   ];
 }
 
