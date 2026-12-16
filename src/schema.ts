@@ -80,6 +80,7 @@ export const ragDocuments = pgTable('rag_documents', {
   managedBy: text('managed_by').notNull().default('legacy'),
   page: integer('page'),
   totalPages: integer('total_pages'),
+  processedPages: integer('processed_pages'),
   error: text('error'),
   attempts: integer('attempts').notNull().default(0),
   availableAt: timestamp('available_at', { withTimezone: true }).notNull().defaultNow(),
@@ -94,8 +95,11 @@ export const ragDocuments = pgTable('rag_documents', {
   check('rag_documents_status_check', sql`${table.status} IN ('uploading','queued','indexing','ready','failed','deleting','expired')`),
   check('rag_documents_managed_by_check', sql`${table.managedBy} IN ('legacy','private_worker')`),
   check('rag_documents_page_check', sql`(${table.page} IS NULL OR ${table.page} > 0) AND (${table.totalPages} IS NULL OR ${table.totalPages} > 0)`),
+  check('rag_documents_processed_pages_check', sql`${table.processedPages} IS NULL OR ${table.processedPages} >= 0`),
   check('rag_documents_attempts_check', sql`${table.attempts} >= 0`),
   index('rag_documents_managed_content_idx').on(table.managedBy, table.userId, table.contentSha256),
+  index('rag_documents_owner_active_idx').on(table.managedBy, table.userId, table.status, table.expiresAt),
+  index('rag_documents_owner_created_idx').on(table.managedBy, table.userId, table.createdAt),
   uniqueIndex('rag_documents_object_prefix_unique')
     .on(table.objectPrefix)
     .where(sql`${table.managedBy} = 'legacy'`),

@@ -20,6 +20,9 @@ describe('validateEnvironment', () => {
       RAG_ENABLED: false,
       RAG_MAX_UPLOAD_BYTES: 5 * 1024 * 1024,
       RAG_MAX_PAGES: 10,
+      RAG_MAX_ACTIVE_DOCUMENTS: 5,
+      RAG_MAX_UPLOADS_PER_DAY: 10,
+      RAG_RETENTION_HOURS: 24,
       RAG_INDEX_TIMEOUT_MS: 4 * 60 * 1000,
       RAG_ARTIFACT_SWEEP_ENABLED: false,
     });
@@ -34,6 +37,30 @@ describe('validateEnvironment', () => {
         AWS_REGION: 'local-1',
       }).RAG_ENABLED,
     ).toBe(false);
+  });
+
+  it('accepts bounded document quotas and retention hours', () => {
+    expect(
+      validateEnvironment({
+        ...required,
+        RAG_MAX_ACTIVE_DOCUMENTS: '2',
+        RAG_MAX_UPLOADS_PER_DAY: '3',
+        RAG_RETENTION_HOURS: '12',
+      }),
+    ).toMatchObject({
+      RAG_MAX_ACTIVE_DOCUMENTS: 2,
+      RAG_MAX_UPLOADS_PER_DAY: 3,
+      RAG_RETENTION_HOURS: 12,
+    });
+    expect(() =>
+      validateEnvironment({ ...required, RAG_MAX_ACTIVE_DOCUMENTS: '21' }),
+    ).toThrow();
+    expect(() =>
+      validateEnvironment({ ...required, RAG_MAX_UPLOADS_PER_DAY: '101' }),
+    ).toThrow();
+    expect(() =>
+      validateEnvironment({ ...required, RAG_RETENTION_HOURS: '169' }),
+    ).toThrow();
   });
 
   it('accepts a private worker and bounded RAG limits', () => {

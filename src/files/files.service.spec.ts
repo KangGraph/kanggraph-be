@@ -1,5 +1,10 @@
-import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
-import { NotFoundException } from '@nestjs/common';
+import {
+  DeleteObjectCommand,
+  GetObjectCommand,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 import type { Pool } from 'pg';
@@ -9,13 +14,34 @@ import {
   MAX_RAG_INDEX_BYTES,
   ragIndexObjectKey,
 } from './files.service.js';
+import { RagUploadQuotaError } from '../documents/rag-documents.repository.js';
 
 const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const fileId = '12345678-1234-4234-8234-123456789abc';
+const existingId = '22345678-1234-4234-8234-123456789abc';
 
-function setup() {
-  const client = { query: vi.fn().mockResolvedValue({ rowCount: 1 }), release: vi.fn() };
-  const db = { query: vi.fn(), connect: vi.fn().mockResolvedValue(client) };
+type QueryResult = { rowCount?: number; rows?: unknown[] };
+
+function setup(options: { existing?: unknown; activeCount?: number; dailyCount?: number } = {}) {
+  const client = {
+    query: vi.fn(async (query: string): Promise<QueryResult> => {
+      if (query.includes('SELECT d.id')) {
+        return { rows: options.existing ? [options.existing] : [] };
+      }
+      if (query.includes('SELECT count(*)::int AS count') && query.includes('date_trunc')) {
+        return { rows: [{ count: options.dailyCount ?? 0 }] };
+      }
+      if (query.includes('SELECT count(*)::int AS count')) {
+        return { rows: [{ count: options.activeCount ?? 0 }] };
+      }
+      return { rowCount: 1 };
+    }),
+    release: vi.fn(),
+  };
+  const db = {
+    query: vi.fn().mockResolvedValue({ rowCount: 1, rows: [] }),
+    connect: vi.fn().mockResolvedValue(client),
+  };
   const storage = { send: vi.fn().mockResolvedValue(undefined) };
   const files = new FilesService(db as unknown as Pool, storage as unknown as S3Client);
   return { client, db, storage, files };
@@ -24,7 +50,7 @@ function setup() {
 beforeEach(() => vi.clearAllMocks());
 
 describe('FilesService RAG storage', () => {
-  it('atomically registers a managed document beside its Files UUID', async () => {
+  it('atomically registers a queued managed document beside its Files UUID with owner quota locks', async () => {
     const { client, files, storage } = setup();
     const body = Buffer.from('%PDF-1.4\\nSynthetic\\n%%EOF');
     const contentSha256 = createHash('sha256').update(body).digest('hex');
@@ -35,16 +61,27 @@ describe('FilesService RAG storage', () => {
       size: body.byteLength,
       buffer: body,
       originalname: 'synthetic.pdf',
-    }, { contentSha256, expiresAt });
+    }, {
+      contentSha256,
+      expiresAt,
+      maxActiveDocuments: 5,
+      maxUploadsPerDay: 10,
+    });
 
     expect(result.attachment.id).toMatch(/^[0-9a-f-]{36}$/);
-    const operations = client.query.mock.calls.map(([query]) => String(query));
-    expect(operations[0]).toBe('BEGIN');
-    expect(operations[1]).toContain('pg_advisory_xact_lock');
-    expect(operations[2]).toContain('INSERT INTO files');
-    expect(operations[3]).toContain('INSERT INTO rag_documents');
-    expect(operations[4]).toBe('COMMIT');
-    const ragInsert = client.query.mock.calls[3]![1] as unknown[];
+    expect(result.attachment.name).toBe('synthetic.pdf');
+    const calls = client.query.mock.calls;
+    expect(calls[0]![0]).toBe('BEGIN');
+    expect(calls[1]![0]).toContain('pg_advisory_xact_lock');
+    expect(calls[1]![1]).toEqual([`private-worker-quota:${ownerId}`]);
+    expect(calls[2]![1]).toEqual([`private-worker:${ownerId}:${contentSha256}`]);
+    expect(calls[3]![0]).toContain('FROM rag_documents d');
+    expect(calls[4]![0]).toContain('count(*)');
+    expect(calls[5]![0]).toContain('date_trunc');
+    expect(calls[6]![0]).toContain('INSERT INTO files');
+    expect(calls[7]![0]).toContain('INSERT INTO rag_documents');
+    expect(calls[8]![0]).toBe('COMMIT');
+    const ragInsert = calls[7]![1] as unknown[];
     expect(ragInsert).toEqual([
       result.attachment.id,
       ownerId,
@@ -53,17 +90,77 @@ describe('FilesService RAG storage', () => {
       `docs/${ownerId}/${contentSha256}/`,
       expiresAt,
     ]);
-    expect(operations[3]).toContain("'private_worker'");
+    expect(calls[7]![0]).toContain("'queued','queued'");
+    expect(calls[7]![0]).toContain("'private_worker'");
     expect(storage.send).toHaveBeenCalledOnce();
     expect(client.release).toHaveBeenCalledOnce();
+  });
+
+  it('returns the existing active owner document for duplicate content and removes the unused upload', async () => {
+    const body = Buffer.from('%PDF-1.4\\nSynthetic\\n%%EOF');
+    const contentSha256 = createHash('sha256').update(body).digest('hex');
+    const { client, files, storage } = setup({
+      existing: { id: existingId, name: 'existing.pdf', mimeType: 'application/pdf', size: body.byteLength },
+    });
+
+    const result = await files.uploadRagDocument(ownerId, {
+      mimetype: 'application/pdf',
+      size: body.byteLength,
+      buffer: body,
+      originalname: 'synthetic.pdf',
+    }, { contentSha256, expiresAt: new Date(Date.now() + 60_000) });
+
+    expect(result.attachment).toMatchObject({
+      id: existingId,
+      name: 'existing.pdf',
+      contentType: 'application/pdf',
+      size: body.byteLength,
+      url: `/api/v1/files/${existingId}`,
+    });
+    expect(client.query.mock.calls.some(([query]) => String(query).includes('INSERT INTO files'))).toBe(false);
+    expect(client.query.mock.calls.at(-1)?.[0]).toBe('COMMIT');
+    expect(storage.send).toHaveBeenCalledTimes(2);
+    expect(storage.send.mock.calls[1]![0]).toBeInstanceOf(DeleteObjectCommand);
+    expect((storage.send.mock.calls[1]![0] as DeleteObjectCommand).input.Key).not.toBe(existingId);
+    expect(client.release).toHaveBeenCalledOnce();
+  });
+
+  it('enforces active and daily upload quotas inside the owner-serialized transaction', async () => {
+    const body = Buffer.from('%PDF-1.4\\nSynthetic\\n%%EOF');
+    const contentSha256 = createHash('sha256').update(body).digest('hex');
+    const active = setup({ activeCount: 2 });
+    await expect(active.files.uploadRagDocument(ownerId, {
+      mimetype: 'application/pdf', size: body.byteLength, buffer: body, originalname: 'synthetic.pdf',
+    }, {
+      contentSha256,
+      expiresAt: new Date(Date.now() + 60_000),
+      maxActiveDocuments: 2,
+      maxUploadsPerDay: 10,
+    })).rejects.toBeInstanceOf(RagUploadQuotaError);
+    expect(active.client.query).toHaveBeenCalledWith('ROLLBACK');
+    expect(active.storage.send).toHaveBeenCalledTimes(2);
+
+    const daily = setup({ activeCount: 1, dailyCount: 3 });
+    await expect(daily.files.uploadRagDocument(ownerId, {
+      mimetype: 'application/pdf', size: body.byteLength, buffer: body, originalname: 'synthetic.pdf',
+    }, {
+      contentSha256,
+      expiresAt: new Date(Date.now() + 60_000),
+      maxActiveDocuments: 5,
+      maxUploadsPerDay: 3,
+    })).rejects.toBeInstanceOf(RagUploadQuotaError);
+    expect(daily.client.query).toHaveBeenCalledWith('ROLLBACK');
+    expect(daily.storage.send).toHaveBeenCalledTimes(2);
   });
 
   it('removes the uploaded file object and rolls back registration on a database failure', async () => {
     const { client, files, storage } = setup();
     const body = Buffer.from('%PDF-1.4\\nSynthetic\\n%%EOF');
     const contentSha256 = createHash('sha256').update(body).digest('hex');
-    client.query.mockImplementation(async (query: string) => {
+    client.query.mockImplementation(async (query: string): Promise<QueryResult> => {
       if (query.includes('INSERT INTO rag_documents')) throw new Error('database failure');
+      if (query.includes('SELECT d.id')) return { rows: [] };
+      if (query.includes('SELECT count(*)::int AS count')) return { rows: [{ count: 0 }] };
       return { rowCount: 1 };
     });
 
@@ -75,6 +172,25 @@ describe('FilesService RAG storage', () => {
     expect((storage.send.mock.calls[1]![0] as DeleteObjectCommand).input).toMatchObject({ Bucket: 'kanggraph-files' });
     expect(client.release).toHaveBeenCalledOnce();
   });
+
+  it('deletes an owned document source object and its Files row', async () => {
+    const { db, files, storage } = setup();
+
+    await files.deleteRagDocumentSource(ownerId, fileId);
+
+    expect(storage.send).toHaveBeenCalledOnce();
+    expect(storage.send.mock.calls[0]![0]).toBeInstanceOf(DeleteObjectCommand);
+    expect((storage.send.mock.calls[0]![0] as DeleteObjectCommand).input).toMatchObject({
+      Bucket: 'kanggraph-files',
+      Key: fileId,
+    });
+    expect(db.query).toHaveBeenCalledWith(
+      'DELETE FROM files WHERE id=$1 AND user_id=$2 AND path=$1::text',
+      [fileId, ownerId],
+    );
+    await expect(files.deleteRagDocumentSource('not-owner', fileId)).rejects.toBeInstanceOf(BadRequestException);
+  });
+
   it('builds an owner-scoped immutable key and rejects unsafe path segments', () => {
     expect(ragIndexObjectKey(ownerId, fileId, 'worker-v1')).toBe(
       `rag-index/v1/${ownerId}/${fileId}/worker-v1.json`,
@@ -88,7 +204,7 @@ describe('FilesService RAG storage', () => {
     const { files, storage } = setup();
 
     await files.putRagIndex(ownerId, fileId, 'worker-v1', '{"version":1}');
-    const command = storage.send.mock.calls[0][0] as PutObjectCommand;
+    const command = storage.send.mock.calls[0]![0] as PutObjectCommand;
     expect(command.input).toMatchObject({
       Bucket: 'kanggraph-files',
       Key: `rag-index/v1/${ownerId}/${fileId}/worker-v1.json`,
@@ -168,7 +284,7 @@ describe('FilesService RAG storage', () => {
       type: 'application/pdf',
       size: 21,
     });
-    expect((storage.send.mock.calls[0][0] as GetObjectCommand).input).toMatchObject({
+    expect((storage.send.mock.calls[0]![0] as GetObjectCommand).input).toMatchObject({
       Bucket: 'kanggraph-files',
       Key: fileId,
     });

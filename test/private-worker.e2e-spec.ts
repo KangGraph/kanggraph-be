@@ -7,6 +7,7 @@ import {
   ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
+  DeleteObjectCommand,
 } from '@aws-sdk/client-s3';
 import { StandardSchemaValidationPipe } from '@nestjs/common';
 import type { INestApplication } from '@nestjs/common';
@@ -36,6 +37,7 @@ const integrationConfigured = Boolean(
 const suite = integrationConfigured ? describe : describe.skip;
 const localHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
 const syntheticPdf = Buffer.from('%PDF-1.4\nSynthetic evidence says the answer is 42.\n%%EOF');
+const digest = createHash('sha256').update(syntheticPdf).digest('hex');
 
 async function bodyText(request: IncomingMessage) {
   const chunks: Buffer[] = [];
@@ -47,6 +49,22 @@ async function applyMigrations(pool: Pool) {
   await migrate(drizzle(pool), {
     migrationsFolder: fileURLToPath(new URL('../drizzle', import.meta.url)),
   });
+}
+
+async function waitForDocument(
+  agent: Agent,
+  id: string,
+  status: 'queued' | 'indexing' | 'ready' | 'failed',
+) {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const response = await agent.get('/api/v1/documents').expect(200);
+    const document = (response.body as Array<{ id: string; status: string }>).find(
+      (item) => item.id === id,
+    );
+    if (document?.status === status) return document;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`Document ${id} did not reach ${status}`);
 }
 
 suite('Private worker backend integration', () => {
@@ -62,10 +80,8 @@ suite('Private worker backend integration', () => {
   let ownerChatId: string;
   let otherChatId: string;
   let workerRequests: Array<{ path: string; body: Record<string, unknown>; authorization?: string }>;
-  let holdNextIndex = false;
-  let indexGate: Promise<void> | undefined;
-  let signalIndex: (() => void) | undefined;
   let originalEnvironment: Record<string, string | undefined>;
+  const storedFiles = new Map<string, Buffer>();
 
   beforeAll(async () => {
     const parsedDatabase = new URL(databaseUrl!);
@@ -99,6 +115,9 @@ suite('Private worker backend integration', () => {
       RAG_ENABLED: process.env.RAG_ENABLED,
       RAG_API_URL: process.env.RAG_API_URL,
       RAG_SERVICE_TOKEN: process.env.RAG_SERVICE_TOKEN,
+      RAG_MAX_ACTIVE_DOCUMENTS: process.env.RAG_MAX_ACTIVE_DOCUMENTS,
+      RAG_MAX_UPLOADS_PER_DAY: process.env.RAG_MAX_UPLOADS_PER_DAY,
+      RAG_RETENTION_HOURS: process.env.RAG_RETENTION_HOURS,
       RAG_INDEX_TIMEOUT_MS: process.env.RAG_INDEX_TIMEOUT_MS,
       RAG_ARTIFACT_SWEEP_ENABLED: process.env.RAG_ARTIFACT_SWEEP_ENABLED,
       RAG_ARTIFACT_S3_ENDPOINT_URL: process.env.RAG_ARTIFACT_S3_ENDPOINT_URL,
@@ -112,7 +131,7 @@ suite('Private worker backend integration', () => {
     worker = createServer(async (incoming, response) => {
       const body = await bodyText(incoming);
       const authorization = incoming.headers.authorization;
-      const requestBody = body ? JSON.parse(body) as Record<string, unknown> : {};
+      const requestBody = body ? (JSON.parse(body) as Record<string, unknown>) : {};
       const path = incoming.url ?? '';
       workerRequests.push({ path, body: requestBody, authorization });
       if (authorization !== 'Bearer synthetic-private-worker-token') {
@@ -121,11 +140,6 @@ suite('Private worker backend integration', () => {
         return;
       }
       if (path === '/v1/index') {
-        if (holdNextIndex) {
-          holdNextIndex = false;
-          signalIndex?.();
-          await indexGate;
-        }
         const pdf = Buffer.from(String(requestBody.pdf_base64), 'base64');
         const documentId = createHash('sha256').update(pdf).digest('hex');
         if (documentId !== requestBody.document_id) {
@@ -142,6 +156,11 @@ suite('Private worker backend integration', () => {
           indexed: true,
           cached: false,
         }));
+        return;
+      }
+      if (path === '/v1/index/progress') {
+        response.writeHead(404, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ error: { code: 'job_not_found', message: 'No active job' } }));
         return;
       }
       if (path === '/v1/ask') {
@@ -175,6 +194,9 @@ suite('Private worker backend integration', () => {
     process.env.RAG_ENABLED = 'true';
     process.env.RAG_API_URL = `http://127.0.0.1:${workerAddress.port}`;
     process.env.RAG_SERVICE_TOKEN = 'synthetic-private-worker-token';
+    process.env.RAG_MAX_ACTIVE_DOCUMENTS = '5';
+    process.env.RAG_MAX_UPLOADS_PER_DAY = '10';
+    process.env.RAG_RETENTION_HOURS = '24';
     process.env.RAG_INDEX_TIMEOUT_MS = '10000';
     process.env.RAG_ARTIFACT_SWEEP_ENABLED = 'true';
     process.env.RAG_ARTIFACT_S3_ENDPOINT_URL = artifactEndpoint;
@@ -183,7 +205,6 @@ suite('Private worker backend integration', () => {
     process.env.RAG_ARTIFACT_S3_SECRET_ACCESS_KEY = artifactSecretKey!;
     process.env.RAG_ARTIFACT_S3_REGION = artifactRegion!;
 
-    const storedFiles = new Map<string, Buffer>();
     const filesStorage = {
       send: vi.fn(async (command: unknown) => {
         if (command instanceof PutObjectCommand) {
@@ -194,6 +215,10 @@ suite('Private worker backend integration', () => {
           const value = storedFiles.get(command.input.Key!);
           if (!value) throw Object.assign(new Error('NoSuchKey'), { name: 'NoSuchKey' });
           return { Body: { transformToByteArray: async () => value }, ContentLength: value.byteLength };
+        }
+        if (command instanceof DeleteObjectCommand) {
+          storedFiles.delete(command.input.Key!);
+          return {};
         }
         return {};
       }),
@@ -262,13 +287,22 @@ suite('Private worker backend integration', () => {
     }
   }, 60_000);
 
-  it('authorizes the unchanged chat flow, deduplicates hashes, serializes indexing, and safely expires worker prefixes', async () => {
+  it('authenticates document lifecycle, indexes on upload, asks only ready data, deduplicates, and cleans sources and prefixes', async () => {
     const uploadRagPdf = async (agent: Agent) => {
       const response = await agent.post('/api/v1/documents')
         .attach('file', syntheticPdf, { filename: 'synthetic.pdf', contentType: 'application/pdf' })
         .field('acceptProcessing', 'true')
         .expect(201);
-      return response.body.id as string;
+      return response.body as {
+        id: string;
+        name: string;
+        status: string;
+        expiresAt: string;
+        stage: string | null;
+        processedPages: number | null;
+        totalPages: number | null;
+        errorCode: string | null;
+      };
     };
     const stream = (agent: Agent, chatId: string, documentIds: string[], consent = true) =>
       agent.post(`/api/v1/chats/${chatId}/stream`).send({
@@ -278,117 +312,111 @@ suite('Private worker backend integration', () => {
         ...(consent ? { acceptProcessing: true } : {}),
       });
 
-    const firstId = await uploadRagPdf(owner);
-    const beforeDeniedReads = workerRequests.length;
-    await stream(owner, ownerChatId, [firstId], false).expect(400);
-    await stream(otherOwner, otherChatId, [firstId]).expect(404);
-    expect(workerRequests).toHaveLength(beforeDeniedReads);
+    await expect(owner.get('/api/v1/documents/config').expect(200)).resolves.toMatchObject({
+      body: {
+        enabled: true,
+        maxUploadBytes: 5 * 1024 * 1024,
+        maxPages: 10,
+        maxActiveDocuments: 5,
+        maxUploadsPerDay: 10,
+        retentionHours: 24,
+      },
+    });
+    const unconsented = await owner.post('/api/v1/documents')
+      .attach('file', syntheticPdf, { filename: 'synthetic.pdf', contentType: 'application/pdf' });
+    expect(unconsented.status).toBe(400);
 
+    const uploaded = await uploadRagPdf(owner);
+    expect(uploaded).toMatchObject({
+      name: 'synthetic.pdf',
+      status: expect.stringMatching(/^(queued|indexing|ready)$/),
+      expiresAt: expect.any(String),
+      errorCode: null,
+    });
+    expect(Object.keys(uploaded).sort()).toEqual([
+      'errorCode',
+      'expiresAt',
+      'id',
+      'name',
+      'processedPages',
+      'stage',
+      'status',
+      'totalPages',
+    ]);
+    const ready = await waitForDocument(owner, uploaded.id, 'ready');
+    expect(ready).toMatchObject({ totalPages: 1, processedPages: 1, errorCode: null });
+
+    const indexRequests = workerRequests.filter(({ path }) => path === '/v1/index');
+    expect(indexRequests.at(-1)?.body).toMatchObject({
+      owner_id: ownerUserId,
+      document_id: digest,
+      strategy: 'kg',
+      max_pages: 10,
+    });
+
+    const beforeDeniedReads = workerRequests.filter(({ path }) => path === '/v1/ask').length;
+    await stream(owner, ownerChatId, [uploaded.id], false).expect(400);
+    await stream(otherOwner, otherChatId, [uploaded.id]).expect(404);
     const ordinary = await owner.post('/api/v1/files/upload')
       .attach('file', syntheticPdf, { filename: 'ordinary.pdf', contentType: 'application/pdf' })
       .expect(201);
-    const ordinaryId = ordinary.body.attachment.id as string;
-    await stream(owner, ownerChatId, [ordinaryId]).expect(404);
-    expect(workerRequests).toHaveLength(beforeDeniedReads);
+    await stream(owner, ownerChatId, [ordinary.body.attachment.id]).expect(404);
+    expect(workerRequests.filter(({ path }) => path === '/v1/ask')).toHaveLength(beforeDeniedReads);
 
-    let signalReceived!: () => void;
-    let releaseIndex!: () => void;
-    const receivedIndex = new Promise<void>((resolve) => { signalReceived = resolve; });
-    indexGate = new Promise<void>((resolve) => { releaseIndex = resolve; });
-    signalIndex = signalReceived;
-    holdNextIndex = true;
-    const firstAsk = stream(owner, ownerChatId, [firstId]).then((response) => response);
-    await Promise.race([
-      receivedIndex,
-      new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error('Worker index was not called')), 10_000)),
-    ]);
-    const concurrent = await stream(owner, ownerChatId, [firstId]).expect(429);
-    expect(concurrent.status).toBe(429);
-    releaseIndex();
-    const firstAnswer = await firstAsk;
-    expect(firstAnswer.status).toBe(200);
-    expect(firstAnswer.text).toContain('Synthetic evidence says the answer is 42.');
-    expect(firstAnswer.text).toContain(`/api/v1/files/${firstId}#page=1`);
-    signalIndex = undefined;
-    indexGate = undefined;
+    const answer = await stream(owner, ownerChatId, [uploaded.id]).expect(200);
+    expect(answer.text).toContain('Synthetic evidence says the answer is 42.');
+    expect(answer.text).toContain(`/api/v1/files/${uploaded.id}#page=1`);
 
-    const duplicateId = await uploadRagPdf(owner);
-    const otherOwnerId = await uploadRagPdf(otherOwner);
-    const beforeMulti = workerRequests.length;
-    const multiAnswer = await stream(owner, ownerChatId, [firstId, duplicateId]).expect(200);
-    expect(multiAnswer.text).toContain(`/api/v1/files/${firstId}#page=1`);
-    const asks = workerRequests.slice(beforeMulti).filter(({ path }) => path === '/v1/ask');
-    const indexes = workerRequests.slice(beforeMulti).filter(({ path }) => path === '/v1/index');
-    const digest = createHash('sha256').update(syntheticPdf).digest('hex');
-    expect(asks).toHaveLength(1);
-    expect(asks[0]?.body.document_ids).toEqual([digest]);
-    expect(indexes).toHaveLength(1);
-    expect(indexes[0]?.body.document_id).toBe(digest);
+    const duplicate = await uploadRagPdf(owner);
+    expect(duplicate.id).toBe(uploaded.id);
+    const listed = await owner.get('/api/v1/documents').expect(200);
+    expect(listed.body.filter(({ id }: { id: string }) => id === uploaded.id)).toHaveLength(1);
+
+    const otherUploaded = await uploadRagPdf(otherOwner);
+    expect(otherUploaded.id).not.toBe(uploaded.id);
+    await waitForDocument(otherOwner, otherUploaded.id, 'ready');
 
     const basePrefix = `docs/${ownerUserId}/${digest}/`;
-    const ownerTwoPrefix = `docs/${otherUserId}/${digest}/`;
     const neighborPrefix = `docs/${ownerUserId}/${digest}-neighbor/`;
-    const otherHashPrefix = `docs/${ownerUserId}/${'b'.repeat(64)}/`;
-    const keys = [
+    const otherPrefix = `docs/${otherUserId}/${digest}/`;
+    const artifactKeys = [
       `${basePrefix}source.pdf`,
       `${basePrefix}graph.ttl`,
       `${basePrefix}parsers/parser-tag/assets/crop-1.png`,
-      `${basePrefix}parsers/parser-tag/inventory.json`,
-      `${ownerTwoPrefix}source.pdf`,
       `${neighborPrefix}keep.txt`,
-      `${otherHashPrefix}keep.txt`,
+      `${otherPrefix}source.pdf`,
     ];
-    for (const key of keys) {
+    for (const key of artifactKeys) {
       await artifactClient.send(new PutObjectCommand({ Bucket: artifactBucket, Key: key, Body: Buffer.from('synthetic artifact') }));
     }
 
-    await database.query('UPDATE rag_documents SET expires_at = now() - interval \'1 minute\' WHERE id = $1', [firstId]);
-    const sweeper = app.get(RagArtifactExpiryService);
-    await expect(sweeper.sweepExpired()).resolves.toMatchObject({ deferred: 1, completed: 0 });
-    await expect(artifactClient.send(new HeadObjectCommand({ Bucket: artifactBucket, Key: `${basePrefix}graph.ttl` }))).resolves.toBeDefined();
-
-    await database.query('UPDATE rag_documents SET expires_at = now() - interval \'1 minute\' WHERE id = $1', [duplicateId]);
-    const beforeExpiredRead = workerRequests.length;
-    await stream(owner, ownerChatId, [firstId]).expect(410);
-    expect(workerRequests).toHaveLength(beforeExpiredRead);
-    const artifactService = app.get(RagWorkerArtifactsService);
-    const cleanupClient = (artifactService as unknown as { client: S3Client }).client;
-    const originalSend = cleanupClient.send.bind(cleanupClient);
-    let injectPartialFailure = true;
-    const partialFailure = vi.spyOn(cleanupClient, 'send').mockImplementation((command, options) => {
-      if (injectPartialFailure && command instanceof DeleteObjectsCommand) {
-        injectPartialFailure = false;
-        const objects = command.input.Delete?.Objects ?? [];
-        const [first, ...remainingObjects] = objects;
-        return originalSend(new DeleteObjectsCommand({
-          Bucket: command.input.Bucket,
-          Delete: { Objects: first ? [first] : [] },
-        }), options).then((result) => ({
-          ...result,
-          Errors: remainingObjects.map(({ Key }) => ({ Key, Code: 'InternalError' })),
-        }));
-      }
-      return originalSend(command, options);
-    });
-    await expect(sweeper.sweepExpired()).resolves.toMatchObject({ completed: 0, failed: 1 });
-    partialFailure.mockRestore();
-    const partialRows = await database.query('SELECT status FROM rag_documents WHERE id = ANY($1::uuid[])', [[firstId, duplicateId]]);
-    expect(partialRows.rows.map(({ status }) => status)).toEqual(['deleting', 'deleting']);
-    await database.query('UPDATE rag_documents SET cleanup_after = now() WHERE id = ANY($1::uuid[])', [[firstId, duplicateId]]);
-    await expect(sweeper.sweepExpired()).resolves.toMatchObject({ completed: 1, failed: 0 });
-
-    const remaining = await artifactClient.send(new ListObjectsV2Command({ Bucket: artifactBucket, Prefix: `docs/${ownerUserId}/` }));
-    const remainingKeys = new Set((remaining.Contents ?? []).map(({ Key }) => Key));
+    await owner.delete(`/api/v1/documents/${uploaded.id}`).expect(204);
+    const afterDelete = await owner.get('/api/v1/documents').expect(200);
+    expect(afterDelete.body.some(({ id }: { id: string }) => id === uploaded.id)).toBe(false);
+    expect(storedFiles.has(uploaded.id)).toBe(false);
+    const remainingFiles = await database.query('SELECT id FROM files WHERE id = $1', [uploaded.id]);
+    expect(remainingFiles.rows).toHaveLength(0);
+    const remainingArtifacts = await artifactClient.send(new ListObjectsV2Command({ Bucket: artifactBucket, Prefix: `docs/${ownerUserId}/` }));
+    const remainingKeys = new Set((remainingArtifacts.Contents ?? []).map(({ Key }) => Key));
     expect(remainingKeys.has(`${basePrefix}source.pdf`)).toBe(false);
     expect(remainingKeys.has(`${basePrefix}graph.ttl`)).toBe(false);
     expect(remainingKeys.has(`${basePrefix}parsers/parser-tag/assets/crop-1.png`)).toBe(false);
-    expect(remainingKeys.has(`${basePrefix}parsers/parser-tag/inventory.json`)).toBe(false);
     expect(remainingKeys.has(`${neighborPrefix}keep.txt`)).toBe(true);
-    expect(remainingKeys.has(`${otherHashPrefix}keep.txt`)).toBe(true);
-    await expect(artifactClient.send(new HeadObjectCommand({ Bucket: artifactBucket, Key: `${ownerTwoPrefix}source.pdf` }))).resolves.toBeDefined();
-    const retainedFiles = await database.query('SELECT id FROM files WHERE id = ANY($1::uuid[]) ORDER BY id', [[firstId, duplicateId, otherOwnerId, ordinaryId]]);
-    expect(retainedFiles.rows).toHaveLength(4);
-    const expiredRows = await database.query('SELECT status FROM rag_documents WHERE id = ANY($1::uuid[])', [[firstId, duplicateId]]);
+    await expect(artifactClient.send(new HeadObjectCommand({ Bucket: artifactBucket, Key: `${otherPrefix}source.pdf` }))).resolves.toBeDefined();
+    await stream(owner, ownerChatId, [uploaded.id]).expect(410);
+
+    const beforeExpiryAsk = workerRequests.filter(({ path }) => path === '/v1/ask').length;
+    await database.query('UPDATE rag_documents SET expires_at = now() - interval \'1 minute\' WHERE id = $1', [otherUploaded.id]);
+    await stream(otherOwner, otherChatId, [otherUploaded.id]).expect(410);
+    expect(workerRequests.filter(({ path }) => path === '/v1/ask')).toHaveLength(beforeExpiryAsk);
+    const sweeper = app.get(RagArtifactExpiryService);
+    await expect(sweeper.sweepExpired()).resolves.toMatchObject({ completed: 1 });
+    expect(storedFiles.has(otherUploaded.id)).toBe(false);
+    const expiredOtherFiles = await database.query('SELECT id FROM files WHERE id = $1', [otherUploaded.id]);
+    expect(expiredOtherFiles.rows).toHaveLength(0);
+    const expiredRows = await database.query('SELECT status FROM rag_documents WHERE id = ANY($1::uuid[])', [[uploaded.id, otherUploaded.id]]);
     expect(expiredRows.rows.map(({ status }) => status)).toEqual(['expired', 'expired']);
+    const artifactService = app.get(RagWorkerArtifactsService);
+    expect(artifactService.isEnabled()).toBe(true);
   }, 60_000);
 });

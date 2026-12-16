@@ -3,14 +3,30 @@ import type { Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
 import { DocumentsController } from './documents.controller.js';
 
+const documentView = {
+  id: 'file-1',
+  name: 'synthetic.pdf',
+  status: 'queued' as const,
+  expiresAt: '2025-01-02T00:00:00.000Z',
+  stage: null,
+  processedPages: null,
+  totalPages: null,
+  errorCode: null,
+};
+
 function setup() {
   const documents = {
     publicConfig: vi.fn().mockReturnValue({
       enabled: false,
       maxUploadBytes: 5 * 1024 * 1024,
       maxPages: 10,
+      maxActiveDocuments: 5,
+      maxUploadsPerDay: 10,
+      retentionHours: 24,
     }),
-    upload: vi.fn().mockResolvedValue({ id: 'file-1', name: 'synthetic.pdf' }),
+    upload: vi.fn().mockResolvedValue(documentView),
+    list: vi.fn().mockResolvedValue([documentView]),
+    deleteDocument: vi.fn().mockResolvedValue(undefined),
   };
   const auth = { user: vi.fn().mockResolvedValue({ id: 'owner-1' }) };
   const controller = new DocumentsController(documents as never, auth as never);
@@ -35,10 +51,22 @@ describe('DocumentsController', () => {
       enabled: false,
       maxUploadBytes: 5 * 1024 * 1024,
       maxPages: 10,
+      maxActiveDocuments: 5,
+      maxUploadsPerDay: 10,
+      retentionHours: 24,
     });
 
     expect(auth.user).toHaveBeenCalledWith('session');
     expect(documents.publicConfig).toHaveBeenCalledOnce();
+    expect(setHeader).toHaveBeenCalledWith('Cache-Control', 'private, no-store');
+  });
+
+  it('lists owned documents behind authentication with private caching', async () => {
+    const { auth, controller, documents, req, res, setHeader } = setup();
+
+    await expect(controller.list(req, res)).resolves.toEqual([documentView]);
+    expect(auth.user).toHaveBeenCalledWith('session');
+    expect(documents.list).toHaveBeenCalledWith('owner-1');
     expect(setHeader).toHaveBeenCalledWith('Cache-Control', 'private, no-store');
   });
 
@@ -57,10 +85,7 @@ describe('DocumentsController', () => {
     expect(auth.user).toHaveBeenCalledTimes(3);
     expect(documents.upload).not.toHaveBeenCalled();
 
-    await expect(controller.upload(req, res, pdf, 'true')).resolves.toEqual({
-      id: 'file-1',
-      name: 'synthetic.pdf',
-    });
+    await expect(controller.upload(req, res, pdf, 'true')).resolves.toEqual(documentView);
     expect(documents.upload).toHaveBeenCalledWith('owner-1', pdf, 'true');
   });
 
@@ -72,5 +97,14 @@ describe('DocumentsController', () => {
       UnauthorizedException,
     );
     expect(documents.upload).not.toHaveBeenCalled();
+  });
+
+  it('deletes an owned document behind authentication', async () => {
+    const { auth, controller, documents, req, res, setHeader } = setup();
+
+    await expect(controller.remove(req, res, 'file-1')).resolves.toBeUndefined();
+    expect(auth.user).toHaveBeenCalledWith('session');
+    expect(documents.deleteDocument).toHaveBeenCalledWith('owner-1', 'file-1');
+    expect(setHeader).toHaveBeenCalledWith('Cache-Control', 'private, no-store');
   });
 });

@@ -8,6 +8,7 @@ import {
   RagBusyError,
   RagClient,
   RagPageLimitError,
+  RagProviderQuotaError,
   RagStaleIndexError,
   RagUnavailableError,
   RagWorkerDocumentExpiredError,
@@ -196,6 +197,109 @@ describe('RagClient', () => {
       expect(calls.every(({ authorization }) => authorization === 'Bearer local-test-token')).toBe(true);
       expect(calls[0]?.body).toEqual({ owner_id: ownerId, document_id: documentId, strategy: 'kg', pdf_base64: pdf.toString('base64') });
       expect(calls[1]?.body).toEqual({ owner_id: ownerId, document_ids: [documentId], strategy: 'kg', question: 'What is stated?' });
+    } finally {
+      await stopServer(server);
+    }
+  });
+
+  it('sends optional max_pages, maps provider quota separately from busy, and reads worker progress', async () => {
+    const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const pdf = Buffer.from('%PDF-1.4\\nSynthetic page\\n%%EOF');
+    const documentId = createHash('sha256').update(pdf).digest('hex');
+    const calls: Array<{ path: string; body: Record<string, unknown>; authorization?: string }> = [];
+    let mode = 'index';
+    const { client, server } = await startServer(async (request, response) => {
+      const text = await bodyText(request);
+      const body = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+      calls.push({ path: request.url ?? '', body, authorization: request.headers.authorization });
+      response.setHeader('Content-Type', 'application/json');
+      if (request.url === '/v1/index/progress') {
+        if (mode === 'no-job') {
+          response.statusCode = 404;
+          response.end(JSON.stringify({ error: { code: 'job_not_found', message: 'No active job' } }));
+        } else if (mode === 'bad-progress') {
+          response.end(JSON.stringify({ stage: '', processed_pages: 'one', total_pages: null }));
+        } else {
+          response.end(JSON.stringify({ stage: 'embed', processed_pages: 1, total_pages: 2 }));
+        }
+        return;
+      }
+      if (mode === 'provider') {
+        response.statusCode = 429;
+        response.end(JSON.stringify({ error: { code: 'provider_quota_exceeded', message: 'Provider quota exceeded' } }));
+        return;
+      }
+      if (mode === 'busy') {
+        response.statusCode = 429;
+        response.end(JSON.stringify({ error: { code: 'worker_busy', message: 'Worker is busy' } }));
+        return;
+      }
+      response.end(JSON.stringify({
+        strategy: 'kg',
+        owner_id: ownerId,
+        document_id: documentId,
+        pages: 2,
+        indexed: true,
+        cached: false,
+      }));
+    });
+
+    try {
+      await expect(
+        client.indexPrivateDocument({ ownerId, documentId, pdf, maxPages: 7 }),
+      ).resolves.toEqual({ pages: 2, cached: false });
+      expect(calls[0]?.path).toBe('/v1/index');
+      expect(calls[0]?.authorization).toBe('Bearer local-test-token');
+      expect(calls[0]?.body).toEqual({
+        owner_id: ownerId,
+        document_id: documentId,
+        strategy: 'kg',
+        max_pages: 7,
+        pdf_base64: pdf.toString('base64'),
+      });
+
+      await expect(client.indexProgress({ ownerId, documentId })).resolves.toEqual({
+        stage: 'embed',
+        processedPages: 1,
+        totalPages: 2,
+      });
+      expect(calls[1]?.path).toBe('/v1/index/progress');
+      expect(calls[1]?.authorization).toBe('Bearer local-test-token');
+      expect(calls[1]?.body).toEqual({ owner_id: ownerId, document_id: documentId });
+
+      mode = 'no-job';
+      await expect(client.indexProgress({ ownerId, documentId })).resolves.toBeUndefined();
+      mode = 'bad-progress';
+      await expect(client.indexProgress({ ownerId, documentId })).rejects.toBeInstanceOf(RagUnavailableError);
+      mode = 'provider';
+      await expect(
+        client.indexPrivateDocument({ ownerId, documentId, pdf, maxPages: 7 }),
+      ).rejects.toBeInstanceOf(RagProviderQuotaError);
+      mode = 'busy';
+      await expect(
+        client.indexPrivateDocument({ ownerId, documentId, pdf, maxPages: 7 }),
+      ).rejects.toBeInstanceOf(RagBusyError);
+    } finally {
+      await stopServer(server);
+    }
+  });
+
+  it('rejects invalid max_pages before making an index request', async () => {
+    let requests = 0;
+    const { client, server } = await startServer(async (_request, response) => {
+      requests += 1;
+      response.end('{}');
+    });
+    const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const pdf = Buffer.from('%PDF-1.4\\n%%EOF');
+    const documentId = createHash('sha256').update(pdf).digest('hex');
+    try {
+      for (const maxPages of [0, 11, 1.5]) {
+        await expect(
+          client.indexPrivateDocument({ ownerId, documentId, pdf, maxPages }),
+        ).rejects.toBeInstanceOf(RagUnavailableError);
+      }
+      expect(requests).toBe(0);
     } finally {
       await stopServer(server);
     }

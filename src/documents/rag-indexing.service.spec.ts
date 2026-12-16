@@ -1,0 +1,224 @@
+import type { ConfigService } from '@nestjs/config';
+import { createHash } from 'node:crypto';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { FilesService } from '../files/files.service.js';
+import {
+  RagBusyError,
+  RagPageLimitError,
+  RagProviderQuotaError,
+  type RagClient,
+} from './rag-client.service.js';
+import { RagIndexingService } from './rag-indexing.service.js';
+import type { RagDocument } from './rag-documents.repository.js';
+
+const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const documentId = '12345678-1234-4234-8234-123456789abc';
+const pdf = Buffer.from('%PDF-1.4\nSynthetic page\n%%EOF');
+const digest = createHash('sha256').update(pdf).digest('hex');
+
+function claimedRecord(options: Partial<RagDocument> = {}): RagDocument {
+  return {
+    id: documentId,
+    userId: ownerId,
+    name: 'synthetic.pdf',
+    contentSha256: digest,
+    objectPrefix: `docs/${ownerId}/${digest}/`,
+    status: 'indexing',
+    stage: 'indexing',
+    managedBy: 'private_worker',
+    expiresAt: new Date(Date.now() + 60_000),
+    totalPages: null,
+    processedPages: null,
+    error: null,
+    leaseExpiresAt: new Date(Date.now() + 60_000),
+    attempts: 1,
+    ...options,
+  };
+}
+
+function setup(settingsOverride: Record<string, unknown> = {}, document: RagDocument = claimedRecord()) {
+  const settings: Record<string, unknown> = {
+    RAG_ENABLED: true,
+    RAG_MAX_UPLOAD_BYTES: 5 * 1024 * 1024,
+    RAG_MAX_PAGES: 10,
+    RAG_INDEX_TIMEOUT_MS: 240_000,
+    ...settingsOverride,
+  };
+  const config = { get: vi.fn((key: string) => settings[key]) };
+  const documents = {
+    claimNextIndexing: vi.fn().mockResolvedValue(document),
+    updateIndexProgress: vi.fn().mockResolvedValue(true),
+    markIndexed: vi.fn().mockResolvedValue(true),
+    markIndexFailed: vi.fn().mockResolvedValue(true),
+    requeueIndexAfterBusy: vi.fn().mockResolvedValue(true),
+  };
+  const files = {
+    getOwned: vi.fn().mockResolvedValue({
+      body: pdf,
+      name: 'synthetic.pdf',
+      type: 'application/pdf',
+      size: pdf.byteLength,
+    }),
+  };
+  const rag = {
+    isConfigured: vi.fn().mockReturnValue(true),
+    indexPrivateDocument: vi.fn().mockResolvedValue({ pages: 3, cached: false }),
+    indexProgress: vi.fn().mockResolvedValue(undefined),
+  };
+  const service = new RagIndexingService(
+    config as unknown as ConfigService,
+    documents as never,
+    files as unknown as FilesService,
+    rag as unknown as RagClient,
+  );
+  return { config, settings, documents, files, rag, service };
+}
+
+beforeEach(() => vi.clearAllMocks());
+
+describe('RagIndexingService', () => {
+  it('claims queued work, sends max_pages, records progress, and marks the document ready', async () => {
+    let resolveIndexing!: (value: { pages: number; cached: boolean }) => void;
+    const indexingPromise = new Promise<{ pages: number; cached: boolean }>((resolve) => {
+      resolveIndexing = resolve;
+    });
+    const { documents, rag, service } = setup();
+    rag.indexPrivateDocument.mockReturnValue(indexingPromise);
+    rag.indexProgress
+      .mockResolvedValueOnce({ stage: 'embed', processedPages: 1, totalPages: 3 })
+      .mockResolvedValue(undefined);
+
+    const processed = service.processNext();
+    await vi.waitFor(() => {
+      expect(documents.updateIndexProgress).toHaveBeenCalledWith(
+        documentId,
+        expect.any(String),
+        'embed',
+        1,
+        3,
+      );
+    });
+    const leaseToken = documents.claimNextIndexing.mock.calls[0]![0] as string;
+    expect(documents.claimNextIndexing).toHaveBeenCalledWith(leaseToken, expect.any(Date));
+    expect(rag.indexPrivateDocument).toHaveBeenCalledWith(
+      { ownerId, documentId: digest, pdf, maxPages: 10 },
+      expect.any(AbortSignal),
+    );
+
+    resolveIndexing({ pages: 3, cached: false });
+    await expect(processed).resolves.toBe(true);
+    expect(documents.markIndexed).toHaveBeenCalledWith(documentId, leaseToken, 3);
+    expect(documents.markIndexFailed).not.toHaveBeenCalled();
+  });
+
+  it('fails durably with provider_quota_exceeded or too_many_pages instead of retrying', async () => {
+    const provider = setup();
+    provider.rag.indexPrivateDocument.mockRejectedValueOnce(new RagProviderQuotaError());
+    await expect(provider.service.processNext()).resolves.toBe(true);
+    expect(provider.documents.markIndexFailed).toHaveBeenCalledWith(
+      documentId,
+      expect.any(String),
+      'provider_quota_exceeded',
+    );
+    expect(provider.documents.requeueIndexAfterBusy).not.toHaveBeenCalled();
+
+    const pages = setup();
+    pages.rag.indexPrivateDocument.mockRejectedValueOnce(new RagPageLimitError());
+    await expect(pages.service.processNext()).resolves.toBe(true);
+    expect(pages.documents.markIndexFailed).toHaveBeenCalledWith(
+      documentId,
+      expect.any(String),
+      'too_many_pages',
+    );
+
+    const overCap = setup({ RAG_MAX_PAGES: 2 });
+    overCap.rag.indexPrivateDocument.mockResolvedValueOnce({ pages: 3, cached: false });
+    await expect(overCap.service.processNext()).resolves.toBe(true);
+    expect(overCap.documents.markIndexFailed).toHaveBeenCalledWith(
+      documentId,
+      expect.any(String),
+      'too_many_pages',
+    );
+    expect(overCap.documents.markIndexed).not.toHaveBeenCalled();
+  });
+
+  it('requeues worker_busy with bounded backoff instead of failing the document', async () => {
+    const { documents, rag, service } = setup({}, claimedRecord({ attempts: 2 }));
+    rag.indexPrivateDocument.mockRejectedValueOnce(new RagBusyError());
+
+    await expect(service.processNext()).resolves.toBe(true);
+
+    expect(documents.requeueIndexAfterBusy).toHaveBeenCalledWith(
+      documentId,
+      expect.any(String),
+      expect.any(Date),
+    );
+    const availableAt = documents.requeueIndexAfterBusy.mock.calls[0]![2] as Date;
+    expect(availableAt.getTime()).toBeGreaterThan(Date.now());
+    expect(availableAt.getTime()).toBeLessThanOrEqual(Date.now() + 10_000);
+    expect(documents.markIndexFailed).not.toHaveBeenCalled();
+  });
+
+  it('marks invalid sources and unexpected worker errors as safe failures', async () => {
+    const stale = setup();
+    stale.files.getOwned.mockResolvedValueOnce({
+      body: Buffer.from('%PDF-1.4\nChanged\n%%EOF'),
+      name: 'synthetic.pdf',
+      type: 'application/pdf',
+      size: 24,
+    });
+    await expect(stale.service.processNext()).resolves.toBe(true);
+    expect(stale.rag.indexPrivateDocument).not.toHaveBeenCalled();
+    expect(stale.documents.markIndexFailed).toHaveBeenCalledWith(
+      documentId,
+      expect.any(String),
+      'worker_unavailable',
+    );
+
+    const failed = setup();
+    failed.rag.indexPrivateDocument.mockRejectedValueOnce(new Error('secret detail'));
+    await expect(failed.service.processNext()).resolves.toBe(true);
+    expect(failed.documents.markIndexFailed).toHaveBeenCalledWith(
+      documentId,
+      expect.any(String),
+      'worker_unavailable',
+    );
+  });
+
+  it('does not claim work while RAG is disabled or configured off, or when the queue is empty', async () => {
+    const disabled = setup({ RAG_ENABLED: false });
+    await expect(disabled.service.processNext()).resolves.toBe(false);
+    expect(disabled.documents.claimNextIndexing).not.toHaveBeenCalled();
+
+    const unconfigured = setup();
+    unconfigured.rag.isConfigured.mockReturnValue(false);
+    await expect(unconfigured.service.processNext()).resolves.toBe(false);
+    expect(unconfigured.documents.claimNextIndexing).not.toHaveBeenCalled();
+
+    const empty = setup();
+    empty.documents.claimNextIndexing.mockResolvedValueOnce(undefined);
+    await expect(empty.service.processNext()).resolves.toBe(false);
+    expect(empty.rag.indexPrivateDocument).not.toHaveBeenCalled();
+  });
+
+  it('cancels an in-flight worker request', async () => {
+    let capturedSignal: AbortSignal | undefined;
+    const { documents, rag, service } = setup();
+    rag.indexPrivateDocument.mockImplementationOnce((_input: unknown, signal?: AbortSignal) => {
+      capturedSignal = signal;
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(new Error('aborted')));
+      });
+    });
+    const processed = service.processNext();
+    await vi.waitFor(() => expect(capturedSignal).toBeDefined());
+    service.cancel(documentId);
+    await expect(processed).resolves.toBe(true);
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(documents.markIndexFailed).toHaveBeenCalledWith(
+      documentId,
+      expect.any(String),
+      'worker_unavailable',
+    );
+  });
+});

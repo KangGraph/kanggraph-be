@@ -1,6 +1,5 @@
 import {
   BadRequestException,
-  GoneException,
   HttpException,
   NotFoundException,
   PayloadTooLargeException,
@@ -13,10 +12,14 @@ import type { FilesService } from '../files/files.service.js';
 import {
   RagBusyError,
   RagPageLimitError,
+  RagProviderQuotaError,
   RagWorkerDocumentMissingError,
 } from './rag-client.service.js';
 import { DocumentsService } from './documents.service.js';
-import type { RagDocument } from './rag-documents.repository.js';
+import {
+  RagUploadQuotaError,
+  type RagDocument,
+} from './rag-documents.repository.js';
 
 const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const firstId = '12345678-1234-4234-8234-123456789abc';
@@ -30,19 +33,28 @@ const uploadedPdf = {
   originalname: 'report.pdf',
 };
 const sha = (pdf: Buffer) => createHash('sha256').update(pdf).digest('hex');
-const now = () => new Date(Date.now() + 60 * 60 * 1000);
+const future = () => new Date(Date.now() + 60 * 60 * 1000);
 
-function record(id: string, pdf: Buffer, options: Partial<RagDocument> = {}): RagDocument {
+function record(id: string, pdf: Buffer, options: Partial<RagDocument> = {}): RagDocument & {
+  name: string;
+  stage: string;
+  processedPages: number | null;
+  error: string | null;
+} {
   const contentSha256 = sha(pdf);
   return {
     id,
     userId: ownerId,
+    name: 'report.pdf',
     contentSha256,
     objectPrefix: `docs/${ownerId}/${contentSha256}/`,
     managedBy: 'private_worker',
-    status: 'queued',
-    expiresAt: now(),
-    totalPages: null,
+    status: 'ready',
+    stage: 'ready',
+    expiresAt: future(),
+    totalPages: 1,
+    processedPages: 1,
+    error: null,
     leaseExpiresAt: null,
     ...options,
   };
@@ -59,11 +71,15 @@ function groundedAnswer(documentIds: string[]) {
   };
 }
 
-function setup(records: RagDocument[] = [record(firstId, firstPdf)]) {
+function setup(initialRecords: RagDocument[] = [record(firstId, firstPdf)]) {
+  const records = initialRecords;
   const settings: Record<string, unknown> = {
     RAG_ENABLED: true,
     RAG_MAX_UPLOAD_BYTES: 5 * 1024 * 1024,
     RAG_MAX_PAGES: 10,
+    RAG_MAX_ACTIVE_DOCUMENTS: 5,
+    RAG_MAX_UPLOADS_PER_DAY: 10,
+    RAG_RETENTION_HOURS: 24,
     RAG_INDEX_TIMEOUT_MS: 240_000,
   };
   const config = { get: vi.fn((key: string) => settings[key]) };
@@ -72,55 +88,119 @@ function setup(records: RagDocument[] = [record(firstId, firstPdf)]) {
     [secondId, secondPdf],
   ]);
   const files = {
-    uploadRagDocument: vi.fn().mockResolvedValue({ attachment: { id: firstId, name: 'report.pdf' } }),
-    getOwned: vi.fn(async (_owner: string, id: string) => {
-      const body = fileBodies.get(id);
-      if (!body) throw new NotFoundException();
-      return { body, name: 'report.pdf', type: 'application/pdf', size: body.byteLength };
+    uploadRagDocument: vi.fn().mockResolvedValue({
+      attachment: { id: firstId, name: 'report.pdf' },
     }),
+    getOwned: vi.fn(async (owner: string, id: string) => {
+      const body = fileBodies.get(id);
+      const doc = records.find((item) => item.id === id && item.userId === owner);
+      if (!body || !doc) throw new NotFoundException();
+      return { body, name: doc.name ?? 'report.pdf', type: 'application/pdf', size: body.byteLength };
+    }),
+    deleteRagDocumentSource: vi.fn().mockResolvedValue(undefined),
   };
   const rag = {
     isConfigured: vi.fn().mockReturnValue(true),
-    indexPrivateDocument: vi.fn().mockResolvedValue({ pages: 1, cached: false }),
+    indexPrivateDocument: vi.fn(),
     askPrivateDocuments: vi.fn(async ({ documentIds }: { documentIds: string[] }) => groundedAnswer(documentIds)),
+    indexProgress: vi.fn().mockResolvedValue(undefined),
   };
   const repository = {
-    findManyOwned: vi.fn(async (_owner: string, ids: string[]) => records.filter(({ id }) => ids.includes(id))),
+    findOwned: vi.fn(async (owner: string, id: string) =>
+      records.find((item) => item.id === id && item.userId === owner),
+    ),
+    findManyOwned: vi.fn(async (owner: string, ids: string[]) =>
+      records.filter((item) => ids.includes(item.id) && item.userId === owner),
+    ),
+    listActiveOwned: vi.fn(async (owner: string) =>
+      records.filter((item) => item.userId === owner),
+    ),
     withPrefixLocks: vi.fn(async (_prefixes: unknown, work: () => Promise<unknown>) => work()),
-    claimForRequest: vi.fn().mockResolvedValue(true),
-    markReady: vi.fn(async (_owner: string, docs: RagDocument[], _token: string, pages: number) => {
-      for (const doc of docs) {
-        const current = records.find(({ id }) => id === doc.id);
-        if (current) Object.assign(current, { status: 'ready', totalPages: pages, leaseExpiresAt: null });
+    beginDocumentDelete: vi.fn(async (owner: string, id: string) => {
+      const current = records.find((item) => item.id === id && item.userId === owner);
+      if (!current || !['queued', 'indexing', 'ready', 'failed'].includes(current.status)) {
+        return false;
       }
+      Object.assign(current, { status: 'deleting', stage: 'deleting', error: null });
       return true;
     }),
-    markFailed: vi.fn().mockResolvedValue(undefined),
+    deferCleanup: vi.fn().mockResolvedValue(undefined),
+    completeCleanup: vi.fn(async (owner: string, contentSha256: string) => {
+      for (const item of records) {
+        if (item.userId === owner && item.contentSha256 === contentSha256 && item.status === 'deleting') {
+          item.status = 'expired';
+          item.stage = 'expired';
+        }
+      }
+    }),
+  };
+  const indexer = { wake: vi.fn(), cancel: vi.fn() };
+  const cleanup = {
+    cleanupLockedPrefix: vi.fn(async () => true),
   };
   const service = new DocumentsService(
     config as unknown as ConfigService,
     files as unknown as FilesService,
     rag as never,
     repository as never,
+    indexer as never,
+    cleanup as never,
   );
-  return { config, settings, files, fileBodies, rag, repository, records, service };
+  return {
+    config,
+    settings,
+    files,
+    fileBodies,
+    rag,
+    repository,
+    indexer,
+    cleanup,
+    records,
+    service,
+  };
 }
 
 beforeEach(() => vi.clearAllMocks());
 
 describe('DocumentsService', () => {
-  it('preserves the public config contract and registers consented uploads with a fixed 24-hour expiry', async () => {
-    const { config, files, service } = setup();
+  it('preserves the public config contract and registers consented uploads as queued documents with configurable retention', async () => {
+    const queued = record(firstId, firstPdf, {
+      status: 'queued',
+      stage: 'queued',
+      totalPages: null,
+      processedPages: null,
+      expiresAt: new Date('2025-01-02T00:00:00.000Z'),
+    });
+    const { config, files, indexer, service } = setup([queued]);
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2025-01-01T00:00:00.000Z'));
     try {
-      expect(service.publicConfig()).toEqual({ enabled: true, maxUploadBytes: 5 * 1024 * 1024, maxPages: 10 });
-      await expect(service.upload(ownerId, uploadedPdf, 'true')).resolves.toEqual({ id: firstId, name: 'report.pdf' });
+      expect(service.publicConfig()).toEqual({
+        enabled: true,
+        maxUploadBytes: 5 * 1024 * 1024,
+        maxPages: 10,
+        maxActiveDocuments: 5,
+        maxUploadsPerDay: 10,
+        retentionHours: 24,
+      });
+      await expect(service.upload(ownerId, uploadedPdf, 'true')).resolves.toEqual({
+        id: firstId,
+        name: 'report.pdf',
+        status: 'queued',
+        expiresAt: '2025-01-02T00:00:00.000Z',
+        stage: null,
+        processedPages: null,
+        totalPages: null,
+        errorCode: null,
+      });
       expect(files.uploadRagDocument).toHaveBeenCalledWith(ownerId, uploadedPdf, {
         contentSha256: sha(firstPdf),
         expiresAt: new Date('2025-01-02T00:00:00.000Z'),
+        maxActiveDocuments: 5,
+        maxUploadsPerDay: 10,
       });
       expect(config.get).toHaveBeenCalledWith('RAG_ENABLED');
+      expect(indexer.wake).toHaveBeenCalledOnce();
     } finally {
       vi.useRealTimers();
     }
@@ -142,14 +222,240 @@ describe('DocumentsService', () => {
     expect(files.uploadRagDocument).not.toHaveBeenCalled();
   });
 
-  it('does not ask for unregistered, foreign, or expired documents', async () => {
-    const { records, repository, rag, service } = setup();
-    repository.findManyOwned.mockResolvedValueOnce([]);
-    await expect(service.ask(ownerId, firstId, 'Question', true)).rejects.toBeInstanceOf(NotFoundException);
-    records[0]!.expiresAt = new Date(Date.now() - 1);
-    await expect(service.ask(ownerId, firstId, 'Question', true)).rejects.toBeInstanceOf(GoneException);
+  it('maps active and daily quota failures to safe 429 responses and storage failures to 503', async () => {
+    const { files, indexer, service } = setup();
+    files.uploadRagDocument.mockRejectedValueOnce(new RagUploadQuotaError('active'));
+    const active = await service.upload(ownerId, uploadedPdf, 'true').catch((error) => error);
+    expect(active).toBeInstanceOf(HttpException);
+    expect((active as HttpException).getStatus()).toBe(429);
+    expect((active as Error).message).toBe('Document upload quota exceeded');
+
+    files.uploadRagDocument.mockRejectedValueOnce(new RagUploadQuotaError('daily'));
+    const daily = await service.upload(ownerId, uploadedPdf, 'true').catch((error) => error);
+    expect(daily).toBeInstanceOf(HttpException);
+    expect((daily as HttpException).getStatus()).toBe(429);
+
+    files.uploadRagDocument.mockRejectedValueOnce(new Error('secret storage detail'));
+    const unavailable = await service.upload(ownerId, uploadedPdf, 'true').catch((error) => error);
+    expect(unavailable).toBeInstanceOf(ServiceUnavailableException);
+    expect((unavailable as Error).message).toBe('Document storage is unavailable');
+    expect(indexer.wake).not.toHaveBeenCalled();
+  });
+
+  it('lists owned documents with the public status, progress, and error fields', async () => {
+    const records = [
+      record(firstId, firstPdf, {
+        status: 'queued',
+        stage: 'queued',
+        totalPages: null,
+        processedPages: null,
+      }),
+      record(secondId, secondPdf, {
+        status: 'indexing',
+        stage: 'embed',
+        totalPages: 3,
+        processedPages: 1,
+      }),
+      record(firstId, secondPdf, {
+        status: 'ready',
+        stage: 'ready',
+        totalPages: 2,
+        processedPages: 2,
+      }),
+      record(secondId, firstPdf, {
+        status: 'failed',
+        stage: 'failed',
+        totalPages: 3,
+        processedPages: 1,
+        error: 'provider_quota_exceeded',
+      }),
+    ];
+    const { service, repository } = setup(records);
+    repository.listActiveOwned.mockResolvedValueOnce(records);
+
+    await expect(service.list(ownerId)).resolves.toEqual([
+      {
+        id: firstId,
+        name: 'report.pdf',
+        status: 'queued',
+        expiresAt: records[0]!.expiresAt.toISOString(),
+        stage: null,
+        processedPages: null,
+        totalPages: null,
+        errorCode: null,
+      },
+      {
+        id: secondId,
+        name: 'report.pdf',
+        status: 'indexing',
+        expiresAt: records[1]!.expiresAt.toISOString(),
+        stage: 'embed',
+        processedPages: 1,
+        totalPages: 3,
+        errorCode: null,
+      },
+      {
+        id: firstId,
+        name: 'report.pdf',
+        status: 'ready',
+        expiresAt: records[2]!.expiresAt.toISOString(),
+        stage: null,
+        processedPages: 2,
+        totalPages: 2,
+        errorCode: null,
+      },
+      {
+        id: secondId,
+        name: 'report.pdf',
+        status: 'failed',
+        expiresAt: records[3]!.expiresAt.toISOString(),
+        stage: null,
+        processedPages: 1,
+        totalPages: 3,
+        errorCode: 'provider_quota_exceeded',
+      },
+    ]);
+    expect(repository.listActiveOwned).toHaveBeenCalledWith(ownerId);
+  });
+
+  it('cancels indexing and removes an owned document source and prefix', async () => {
+    const ready = record(firstId, firstPdf);
+    const { service, indexer, repository, cleanup } = setup([ready]);
+
+    await expect(service.deleteDocument(ownerId, firstId)).resolves.toBeUndefined();
+
+    expect(indexer.cancel).toHaveBeenCalledWith(firstId);
+    expect(repository.withPrefixLocks).toHaveBeenCalledWith(
+      [{ userId: ownerId, contentSha256: sha(firstPdf) }],
+      expect.any(Function),
+    );
+    expect(repository.beginDocumentDelete).toHaveBeenCalledWith(ownerId, firstId);
+    expect(cleanup.cleanupLockedPrefix).toHaveBeenCalledWith(
+      ownerId,
+      sha(firstPdf),
+      expect.any(Date),
+    );
+  });
+
+  it('rejects foreign, missing, expired, or invalid document deletions', async () => {
+    const expired = record(firstId, firstPdf, { expiresAt: new Date(Date.now() - 1000) });
+    const { service, repository, cleanup } = setup([expired]);
+
+    await expect(service.deleteDocument(ownerId, 'not-a-uuid')).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.deleteDocument('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', firstId)).rejects.toBeInstanceOf(NotFoundException);
+    await expect(service.deleteDocument(ownerId, firstId)).rejects.toBeInstanceOf(NotFoundException);
+    expect(repository.beginDocumentDelete).not.toHaveBeenCalled();
+    expect(cleanup.cleanupLockedPrefix).not.toHaveBeenCalled();
+  });
+
+  it('defers cleanup safely when early deletion cleanup fails', async () => {
+    const ready = record(firstId, firstPdf);
+    const { service, repository, cleanup } = setup([ready]);
+    cleanup.cleanupLockedPrefix.mockRejectedValueOnce(new Error('storage detail'));
+
+    await expect(service.deleteDocument(ownerId, firstId)).resolves.toBeUndefined();
+    expect(repository.deferCleanup).toHaveBeenCalledWith(
+      ownerId,
+      sha(firstPdf),
+      expect.any(Date),
+    );
+  });
+
+  it('uses ready documents for ask without indexing or mutating expiry', async () => {
+    const ready = record(firstId, firstPdf);
+    const expiresAt = ready.expiresAt;
+    const { rag, records, service } = setup([ready]);
+
+    await expect(service.ask(ownerId, firstId, ' What does it say? ', true)).resolves.toEqual({
+      answer: 'The synthetic source states this clearly.',
+      citations: [{ documentId: firstId, page: 1 }],
+    });
+
     expect(rag.indexPrivateDocument).not.toHaveBeenCalled();
-    expect(rag.askPrivateDocuments).not.toHaveBeenCalled();
+    expect(rag.askPrivateDocuments).toHaveBeenCalledWith({
+      ownerId,
+      documentIds: [sha(firstPdf)],
+      question: 'What does it say?',
+    });
+    expect(records[0]!.status).toBe('ready');
+    expect(records[0]!.expiresAt).toBe(expiresAt);
+  });
+
+  it('refuses to ask queued, indexing, failed, or expired documents without worker calls', async () => {
+    const cases: Array<[string, Partial<RagDocument>, number]> = [
+      ['queued', { status: 'queued', stage: 'queued' }, 429],
+      ['indexing', { status: 'indexing', stage: 'parse' }, 429],
+      ['failed', { status: 'failed', stage: 'failed', error: 'too_many_pages' }, 409],
+      ['expired', { expiresAt: new Date(Date.now() - 1000) }, 410],
+    ];
+    for (const [label, options, status] of cases) {
+      const { rag, records, service } = setup([record(firstId, firstPdf, options)]);
+      const error = await service.ask(ownerId, firstId, 'Question', true).catch((failure) => failure);
+      expect(error, label).toBeInstanceOf(HttpException);
+      expect((error as HttpException).getStatus(), label).toBe(status);
+      expect(rag.indexPrivateDocument, label).not.toHaveBeenCalled();
+      expect(rag.askPrivateDocuments, label).not.toHaveBeenCalled();
+      expect(records[0]!.status, label).toBe(options.status ?? 'ready');
+    }
+  });
+
+  it('deduplicates identical hashes for private worker asks and maps citations to the first selected backend ID', async () => {
+    const duplicateId = '32345678-1234-4234-8234-123456789abc';
+    const records = [record(firstId, firstPdf), record(duplicateId, firstPdf)];
+    const { rag, repository, fileBodies, service } = setup(records);
+    fileBodies.set(duplicateId, firstPdf);
+
+    await expect(service.askMany(ownerId, [firstId, duplicateId], 'Question', true)).resolves.toEqual({
+      answer: 'The synthetic source states this clearly.',
+      citations: [{ documentId: firstId, page: 1 }],
+    });
+
+    expect(repository.withPrefixLocks).toHaveBeenCalledWith(
+      [
+        { userId: ownerId, contentSha256: sha(firstPdf) },
+        { userId: ownerId, contentSha256: sha(firstPdf) },
+      ],
+      expect.any(Function),
+    );
+    expect(rag.indexPrivateDocument).not.toHaveBeenCalled();
+    expect(rag.askPrivateDocuments).toHaveBeenCalledOnce();
+    expect(rag.askPrivateDocuments).toHaveBeenCalledWith({
+      ownerId,
+      documentIds: [sha(firstPdf)],
+      question: 'Question',
+    });
+  });
+
+  it('supports multiple distinct ready documents and maps each cited hash to its authorized file ID', async () => {
+    const records = [record(firstId, firstPdf), record(secondId, secondPdf)];
+    const { rag, service } = setup(records);
+
+    await expect(service.askMany(ownerId, [firstId, secondId], 'Question', true)).resolves.toEqual({
+      answer: 'The synthetic source states this clearly.',
+      citations: [
+        { documentId: firstId, page: 1 },
+        { documentId: secondId, page: 1 },
+      ],
+    });
+    expect(rag.indexPrivateDocument).not.toHaveBeenCalled();
+    expect(rag.askPrivateDocuments).toHaveBeenCalledWith({
+      ownerId,
+      documentIds: [sha(firstPdf), sha(secondPdf)],
+      question: 'Question',
+    });
+  });
+
+  it('does not reindex missing worker artifacts on ask', async () => {
+    const ready = record(firstId, firstPdf);
+    const expiresAt = ready.expiresAt;
+    const { rag, records, service } = setup([ready]);
+    rag.askPrivateDocuments.mockRejectedValueOnce(new RagWorkerDocumentMissingError());
+
+    await expect(service.ask(ownerId, firstId, 'Question', true)).rejects.toBeInstanceOf(
+      ServiceUnavailableException,
+    );
+    expect(rag.indexPrivateDocument).not.toHaveBeenCalled();
+    expect(records[0]!.expiresAt).toBe(expiresAt);
   });
 
   it('rejects malformed managed metadata and stale files before worker requests', async () => {
@@ -161,70 +467,6 @@ describe('DocumentsService', () => {
     await expect(service.ask(ownerId, firstId, 'Question', true)).rejects.toBeInstanceOf(NotFoundException);
     expect(files.getOwned).toHaveBeenCalledTimes(1);
     expect(rag.indexPrivateDocument).not.toHaveBeenCalled();
-    expect(rag.askPrivateDocuments).not.toHaveBeenCalled();
-  });
-
-  it('indexes from verified owned bytes and maps grounded worker citations to the backend document ID', async () => {
-    const { rag, repository, service } = setup();
-    await expect(service.ask(ownerId, firstId, ' What does it say? ', true)).resolves.toEqual({
-      answer: 'The synthetic source states this clearly.',
-      citations: [{ documentId: firstId, page: 1 }],
-    });
-    expect(rag.indexPrivateDocument).toHaveBeenCalledWith({ ownerId, documentId: sha(firstPdf), pdf: firstPdf });
-    expect(rag.askPrivateDocuments).toHaveBeenCalledWith({ ownerId, documentIds: [sha(firstPdf)], question: 'What does it say?' });
-    expect(repository.markReady).toHaveBeenCalledOnce();
-  });
-
-  it('reuses a ready worker index and does not refresh backend expiry', async () => {
-    const ready = record(firstId, firstPdf, { status: 'ready', totalPages: 1 });
-    const expiresAt = ready.expiresAt;
-    const { rag, repository, records, service } = setup([ready]);
-    await service.ask(ownerId, firstId, 'Another question', true);
-    expect(rag.indexPrivateDocument).not.toHaveBeenCalled();
-    expect(records[0]!.expiresAt).toBe(expiresAt);
-    expect(repository.markReady).toHaveBeenCalledOnce();
-  });
-
-  it('deduplicates identical hashes for private worker calls and maps citations to the first selected backend ID', async () => {
-    const duplicateId = '32345678-1234-4234-8234-123456789abc';
-    const records = [record(firstId, firstPdf), record(duplicateId, firstPdf)];
-    const { rag, repository, fileBodies, service } = setup(records);
-    fileBodies.set(duplicateId, firstPdf);
-    await expect(service.askMany(ownerId, [firstId, duplicateId], 'Question', true)).resolves.toEqual({
-      answer: 'The synthetic source states this clearly.',
-      citations: [{ documentId: firstId, page: 1 }],
-    });
-    expect(repository.withPrefixLocks).toHaveBeenCalledWith(
-      [{ userId: ownerId, contentSha256: sha(firstPdf) }, { userId: ownerId, contentSha256: sha(firstPdf) }],
-      expect.any(Function),
-    );
-    expect(rag.indexPrivateDocument).toHaveBeenCalledOnce();
-    expect(rag.askPrivateDocuments).toHaveBeenCalledWith({ ownerId, documentIds: [sha(firstPdf)], question: 'Question' });
-  });
-
-  it('supports multiple distinct documents and maps each cited hash to its authorized file ID', async () => {
-    const records = [record(firstId, firstPdf), record(secondId, secondPdf)];
-    const { rag, service } = setup(records);
-    await expect(service.askMany(ownerId, [firstId, secondId], 'Question', true)).resolves.toEqual({
-      answer: 'The synthetic source states this clearly.',
-      citations: [
-        { documentId: firstId, page: 1 },
-        { documentId: secondId, page: 1 },
-      ],
-    });
-    expect(rag.indexPrivateDocument).toHaveBeenCalledTimes(2);
-    expect(rag.askPrivateDocuments).toHaveBeenCalledWith({ ownerId, documentIds: [sha(firstPdf), sha(secondPdf)], question: 'Question' });
-  });
-
-  it('reindexes once when worker artifacts are absent but keeps the original expiry', async () => {
-    const ready = record(firstId, firstPdf, { status: 'ready', totalPages: 1 });
-    const expiry = ready.expiresAt;
-    const { rag, repository, records, service } = setup([ready]);
-    rag.askPrivateDocuments.mockRejectedValueOnce(new RagWorkerDocumentMissingError());
-    await service.ask(ownerId, firstId, 'Question', true);
-    expect(rag.indexPrivateDocument).toHaveBeenCalledOnce();
-    expect(repository.claimForRequest).toHaveBeenCalledTimes(2);
-    expect(records[0]!.expiresAt).toBe(expiry);
   });
 
   it('does not contact the worker without consent, when RAG is disabled, or for invalid questions', async () => {
@@ -234,29 +476,35 @@ describe('DocumentsService', () => {
     await expect(service.ask(ownerId, firstId, 'Question', true)).rejects.toBeInstanceOf(ServiceUnavailableException);
     settings.RAG_ENABLED = true;
     await expect(service.ask(ownerId, firstId, 'x'.repeat(4001), true)).rejects.toBeInstanceOf(BadRequestException);
-    expect(rag.indexPrivateDocument).not.toHaveBeenCalled();
     expect(rag.askPrivateDocuments).not.toHaveBeenCalled();
   });
 
-  it('maps busy, page-limit, and worker failures to safe errors', async () => {
+  it('maps busy, provider quota, page-limit, and worker failures to safe errors', async () => {
     const { rag, service } = setup();
-    rag.indexPrivateDocument.mockRejectedValueOnce(new RagBusyError());
+
+    rag.askPrivateDocuments.mockRejectedValueOnce(new RagBusyError());
     const busy = await service.ask(ownerId, firstId, 'Question', true).catch((error) => error);
     expect(busy).toBeInstanceOf(HttpException);
     expect((busy as HttpException).getStatus()).toBe(429);
-    rag.indexPrivateDocument.mockRejectedValueOnce(new RagPageLimitError());
+
+    rag.askPrivateDocuments.mockRejectedValueOnce(new RagProviderQuotaError());
+    const quota = await service.ask(ownerId, firstId, 'Question', true).catch((error) => error);
+    expect(quota).toBeInstanceOf(HttpException);
+    expect((quota as HttpException).getStatus()).toBe(429);
+
+    rag.askPrivateDocuments.mockRejectedValueOnce(new RagPageLimitError());
     await expect(service.ask(ownerId, firstId, 'Question', true)).rejects.toBeInstanceOf(PayloadTooLargeException);
+
     rag.askPrivateDocuments.mockRejectedValueOnce(new Error('secret detail'));
     const unavailable = await service.ask(ownerId, firstId, 'Question', true).catch((error) => error);
     expect(unavailable).toBeInstanceOf(ServiceUnavailableException);
     expect((unavailable as Error).message).toBe('Document RAG is unavailable');
   });
 
-  it('does not let historical or ordinary file records become managed on read', async () => {
+  it('does not ask for unregistered or foreign documents', async () => {
     const { repository, rag, service } = setup();
     repository.findManyOwned.mockResolvedValueOnce([]);
     await expect(service.ask(ownerId, firstId, 'Question', true)).rejects.toBeInstanceOf(NotFoundException);
-    expect(rag.indexPrivateDocument).not.toHaveBeenCalled();
     expect(rag.askPrivateDocuments).not.toHaveBeenCalled();
   });
 });

@@ -2,7 +2,10 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
+  HttpCode,
+  Param,
   Post,
   Req,
   Res,
@@ -26,6 +29,13 @@ export class DocumentsController {
 
   private token(req: Request) {
     return req.cookies?.kg_session as string | undefined;
+  }
+
+  @Get()
+  async list(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    const user = await this.auth.user(this.token(req));
+    res.setHeader('Cache-Control', 'private, no-store');
+    return this.documents.list(user.id);
   }
 
   @Get('config')
@@ -53,5 +63,17 @@ export class DocumentsController {
     }
     res.setHeader('Cache-Control', 'private, no-store');
     return this.documents.upload(user.id, file, acceptProcessing);
+  }
+
+  @Delete(':id')
+  @HttpCode(204)
+  async remove(
+    @Req() req: Request,
+    @Res({ passthrough: true }) res: Response,
+    @Param('id') id: string,
+  ) {
+    const user = await this.auth.user(this.token(req));
+    res.setHeader('Cache-Control', 'private, no-store');
+    await this.documents.deleteDocument(user.id, id);
   }
 }

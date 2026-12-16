@@ -1,43 +1,56 @@
 import {
   BadRequestException,
+  ConflictException,
   GoneException,
   HttpException,
   HttpStatus,
   Injectable,
   NotFoundException,
+  Optional,
   PayloadTooLargeException,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import type { UploadedFile } from '../files/files.service.js';
 import { FilesService } from '../files/files.service.js';
-import {
-  RagBusyError,
-  RagClient,
-  RagPageLimitError,
-  RagUnavailableError,
-  RagWorkerDocumentExpiredError,
-  RagWorkerDocumentMissingError,
-  type RagPrivateAnswer,
-} from './rag-client.service.js';
+import { RagBusyError, RagClient, RagPageLimitError, RagProviderQuotaError, RagUnavailableError, RagWorkerDocumentExpiredError, RagWorkerDocumentMissingError, type RagPrivateAnswer } from './rag-client.service.js';
+import { RagArtifactExpiryService } from './rag-artifact-expiry.service.js';
 import {
   RagDocumentBusyError,
   RagDocumentsRepository,
+  RagUploadQuotaError,
   type RagDocument,
 } from './rag-documents.repository.js';
+import { RagIndexingService } from './rag-indexing.service.js';
 
 const defaultMaximumBytes = 5 * 1024 * 1024;
 const defaultMaximumPages = 10;
-const documentRetentionMs = 24 * 60 * 60 * 1000;
+const defaultMaxActiveDocuments = 5;
+const defaultMaxUploadsPerDay = 10;
+const defaultRetentionHours = 24;
 const maximumQuestionDocuments = 8;
 const maximumQuestionSourceBytes = 20 * 1024 * 1024;
+const retryDelayMs = 5 * 60 * 1000;
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const documentIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const sha256Pattern = /^[0-9a-f]{64}$/;
-const eligibleStatuses = new Set(['queued', 'ready', 'failed', 'indexing']);
+const activeStatuses = new Set(['queued', 'indexing', 'ready', 'failed']);
 type SelectedDocument = { record: RagDocument; body: Buffer };
 type DocumentGroup = { sha256: string; documents: SelectedDocument[] };
 type DocumentAnswer = { answer: string; citations: Array<{ documentId: string; page: number }> };
+
+export type DocumentStatus = 'queued' | 'indexing' | 'ready' | 'failed';
+export type DocumentView = {
+  id: string;
+  name: string;
+  status: DocumentStatus;
+  expiresAt: string;
+  stage: string | null;
+  processedPages: number | null;
+  totalPages: number | null;
+  errorCode: string | null;
+};
 
 @Injectable()
 export class DocumentsService {
@@ -46,6 +59,8 @@ export class DocumentsService {
     private readonly files: FilesService,
     private readonly rag: RagClient,
     private readonly documents: RagDocumentsRepository,
+    @Optional() private readonly indexer?: RagIndexingService,
+    @Optional() private readonly expiry?: RagArtifactExpiryService,
   ) {}
 
   publicConfig() {
@@ -53,10 +68,27 @@ export class DocumentsService {
       enabled: this.isAvailable(),
       maxUploadBytes: this.maxUploadBytes,
       maxPages: this.maxPages,
+      maxActiveDocuments: this.maxActiveDocuments,
+      maxUploadsPerDay: this.maxUploadsPerDay,
+      retentionHours: this.retentionHours,
     };
   }
 
-  async upload(userId: string, file: UploadedFile | undefined, consent?: string) {
+  async list(userId: string): Promise<DocumentView[]> {
+    try {
+      const records = await this.documents.listActiveOwned(userId);
+      return records.map((record) => toDocumentView(record));
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      throw new ServiceUnavailableException('Document RAG is unavailable');
+    }
+  }
+
+  async upload(
+    userId: string,
+    file: UploadedFile | undefined,
+    consent?: string,
+  ): Promise<DocumentView> {
     if (consent !== 'true') {
       throw new BadRequestException('Explicit consent is required to process this PDF');
     }
@@ -72,13 +104,80 @@ export class DocumentsService {
     this.assertAvailable();
 
     const contentSha256 = createHash('sha256').update(file.buffer).digest('hex');
+    const expiresAt = new Date(Date.now() + this.retentionHours * 60 * 60 * 1000);
+    let attachment: { id: string; name: string };
     try {
-      const { attachment } = await this.files.uploadRagDocument(userId, file, {
+      ({ attachment } = await this.files.uploadRagDocument(userId, file, {
         contentSha256,
-        expiresAt: new Date(Date.now() + documentRetentionMs),
-      });
-      return { id: attachment.id, name: attachment.name };
+        expiresAt,
+        maxActiveDocuments: this.maxActiveDocuments,
+        maxUploadsPerDay: this.maxUploadsPerDay,
+      }));
+    } catch (error) {
+      if (error instanceof RagUploadQuotaError) {
+        throw new HttpException('Document upload quota exceeded', HttpStatus.TOO_MANY_REQUESTS);
+      }
+      if (error instanceof BadRequestException) throw error;
+      throw new ServiceUnavailableException('Document storage is unavailable');
+    }
+
+    let record: RagDocument | undefined;
+    try {
+      record = await this.documents.findOwned(userId, attachment.id);
     } catch {
+      throw new ServiceUnavailableException('Document storage is unavailable');
+    }
+    if (!record) throw new ServiceUnavailableException('Document storage is unavailable');
+    this.indexer?.wake();
+    return toDocumentView(record, attachment.name);
+  }
+
+  async deleteDocument(userId: string, id: string): Promise<void> {
+    if (!uuidPattern.test(id)) throw new NotFoundException('Document not found');
+    let record: RagDocument | undefined;
+    try {
+      record = await this.documents.findOwned(userId, id);
+    } catch {
+      throw new ServiceUnavailableException('Document storage is unavailable');
+    }
+    if (!this.isDeletableRecord(userId, record)) {
+      throw new NotFoundException('Document not found');
+    }
+    this.indexer?.cancel(id);
+    const retryAt = new Date(Date.now() + retryDelayMs);
+    try {
+      await this.documents.withPrefixLocks(
+        [{ userId, contentSha256: record.contentSha256 }],
+        async () => {
+          const current = await this.documents.findOwned(userId, id);
+          if (!this.isDeletableRecord(userId, current)) {
+            throw new NotFoundException('Document not found');
+          }
+          const marked = await this.documents.beginDocumentDelete(userId, id);
+          if (!marked) throw new NotFoundException('Document not found');
+          try {
+            if (this.expiry) {
+              await this.expiry.cleanupLockedPrefix(
+                userId,
+                current.contentSha256,
+                retryAt,
+              );
+            } else {
+              await this.files.deleteRagDocumentSource(userId, id);
+              await this.documents.completeCleanup(userId, current.contentSha256);
+            }
+          } catch {
+            await this.documents
+              .deferCleanup(userId, current.contentSha256, retryAt)
+              .catch(() => undefined);
+          }
+        },
+      );
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      if (error instanceof RagDocumentBusyError) {
+        throw new HttpException('Document RAG is busy', HttpStatus.TOO_MANY_REQUESTS);
+      }
       throw new ServiceUnavailableException('Document storage is unavailable');
     }
   }
@@ -123,7 +222,7 @@ export class DocumentsService {
     if (records.length !== ids.length) throw new NotFoundException('Document not found');
     const byId = new Map(records.map((record) => [record.id, record]));
     const ordered = ids.map((id) => byId.get(id)).filter((record): record is RagDocument => record !== undefined);
-    ordered.forEach((record) => this.assertEligibleRecord(userId, record));
+    ordered.forEach((record) => this.assertAskEligibleRecord(userId, record));
     const prefixes = ordered.map(({ userId: owner, contentSha256 }) => ({
       userId: owner,
       contentSha256,
@@ -148,67 +247,27 @@ export class DocumentsService {
     if (records.length !== ids.length) throw new NotFoundException('Document not found');
     const byId = new Map(records.map((record) => [record.id, record]));
     const ordered = ids.map((id) => byId.get(id)).filter((record): record is RagDocument => record !== undefined);
-    ordered.forEach((record) => this.assertEligibleRecord(userId, record));
+    ordered.forEach((record) => this.assertAskEligibleRecord(userId, record));
 
     const selected = await this.loadAndVerifyFiles(userId, ordered);
     const groups = groupDocuments(selected);
-    const leaseToken = randomUUID();
-    const leaseExpiresAt = new Date(Date.now() + 2 * this.workerTimeoutMs + 60_000);
-    if (!await this.documents.claimForRequest(userId, ordered, leaseToken, leaseExpiresAt)) {
-      throw new RagDocumentBusyError();
-    }
-
-    try {
-      const pages = new Map<string, number>();
-      for (const group of groups) {
-        const storedPages = group.documents.map(({ record }) => record.totalPages);
-        const canReuse = group.documents.every(({ record }) =>
-          record.status === 'ready' && Number.isInteger(record.totalPages) &&
-          Number(record.totalPages) > 0 && storedPages.every((value) => value === storedPages[0]),
-        );
-        if (canReuse) {
-          pages.set(group.sha256, Number(storedPages[0]));
-        } else {
-          pages.set(group.sha256, await this.indexGroup(userId, group));
-        }
-      }
-      await this.markGroupsReady(userId, groups, leaseToken, pages);
-
-      let answer: RagPrivateAnswer;
-      try {
-        answer = await this.rag.askPrivateDocuments({
-          ownerId: userId,
-          documentIds: groups.map(({ sha256 }) => sha256),
-          question,
-        });
-      } catch (error) {
-        if (!(error instanceof RagWorkerDocumentMissingError || error instanceof RagWorkerDocumentExpiredError)) {
-          throw error;
-        }
-        if (!await this.documents.claimForRequest(userId, ordered, leaseToken, leaseExpiresAt)) {
-          throw new RagDocumentBusyError();
-        }
-        for (const group of groups) pages.set(group.sha256, await this.indexGroup(userId, group));
-        await this.markGroupsReady(userId, groups, leaseToken, pages);
-        answer = await this.rag.askPrivateDocuments({
-          ownerId: userId,
-          documentIds: groups.map(({ sha256 }) => sha256),
-          question,
-        });
-      }
-      this.assertCitationPages(answer, groups, pages);
-      return mapAnswerToDocuments(answer, groups);
-    } catch (error) {
-      await this.documents.markFailed(userId, ordered, leaseToken).catch(() => undefined);
-      throw error;
-    }
+    const pages = new Map(
+      groups.map(({ sha256, documents }) => [sha256, Number(documents[0]!.record.totalPages)]),
+    );
+    const answer = await this.rag.askPrivateDocuments({
+      ownerId: userId,
+      documentIds: groups.map(({ sha256 }) => sha256),
+      question,
+    });
+    this.assertCitationPages(answer, groups, pages);
+    return mapAnswerToDocuments(answer, groups);
   }
 
   private async loadAndVerifyFiles(userId: string, records: RagDocument[]): Promise<SelectedDocument[]> {
     const selected: SelectedDocument[] = [];
     let totalBytes = 0;
     for (const record of records) {
-      this.assertEligibleRecord(userId, record);
+      this.assertAskEligibleRecord(userId, record);
       let file: Awaited<ReturnType<FilesService['getOwned']>>;
       try {
         file = await this.files.getOwned(userId, record.id);
@@ -234,32 +293,6 @@ export class DocumentsService {
     return selected;
   }
 
-  private async indexGroup(userId: string, group: DocumentGroup) {
-    const [{ body }] = group.documents;
-    const result = await this.rag.indexPrivateDocument({
-      ownerId: userId,
-      documentId: group.sha256,
-      pdf: body,
-    });
-    if (result.pages > this.maxPages) {
-      throw new PayloadTooLargeException('PDF exceeds the configured page limit');
-    }
-    return result.pages;
-  }
-
-  private async markGroupsReady(
-    userId: string,
-    groups: DocumentGroup[],
-    leaseToken: string,
-    pages: Map<string, number>,
-  ) {
-    for (const group of groups) {
-      if (!await this.documents.markReady(userId, group.documents.map(({ record }) => record), leaseToken, pages.get(group.sha256)!)) {
-        throw new GoneException('Document has expired');
-      }
-    }
-  }
-
   private assertCitationPages(answer: RagPrivateAnswer, groups: DocumentGroup[], pages: Map<string, number>) {
     const pageLimits = new Map(groups.map(({ sha256 }) => [sha256, pages.get(sha256)]));
     if (answer.citations.some(({ documentId, page }) => page > (pageLimits.get(documentId) ?? 0))) {
@@ -267,7 +300,19 @@ export class DocumentsService {
     }
   }
 
-  private assertEligibleRecord(userId: string, record: RagDocument) {
+  private isDeletableRecord(userId: string, record: RagDocument | undefined): record is RagDocument {
+    return (
+      record !== undefined &&
+      record.userId === userId &&
+      record.managedBy === 'private_worker' &&
+      activeStatuses.has(record.status) &&
+      record.expiresAt instanceof Date &&
+      Number.isFinite(record.expiresAt.getTime()) &&
+      record.expiresAt.getTime() > Date.now()
+    );
+  }
+
+  private assertAskEligibleRecord(userId: string, record: RagDocument) {
     if (
       record.userId !== userId ||
       record.managedBy !== 'private_worker' ||
@@ -280,16 +325,25 @@ export class DocumentsService {
       throw new ServiceUnavailableException('Document RAG is unavailable');
     }
     if (record.expiresAt.getTime() <= Date.now()) throw new GoneException('Document has expired');
-    if (record.status === 'indexing' && record.leaseExpiresAt instanceof Date && record.leaseExpiresAt.getTime() > Date.now()) {
-      throw new HttpException('Document RAG is busy', HttpStatus.TOO_MANY_REQUESTS);
+    if (record.status === 'queued' || record.status === 'indexing') {
+      throw new HttpException('Document is still indexing', HttpStatus.TOO_MANY_REQUESTS);
     }
-    if (!eligibleStatuses.has(record.status)) throw new GoneException('Document has expired');
+    if (record.status === 'failed') {
+      throw new ConflictException('Document is not ready');
+    }
+    if (record.status !== 'ready') throw new GoneException('Document has expired');
+    if (!Number.isInteger(record.totalPages) || Number(record.totalPages) <= 0) {
+      throw new ServiceUnavailableException('Document RAG is unavailable');
+    }
   }
 
   private mapWorkerError(error: unknown): never {
     if (error instanceof HttpException || error instanceof NotFoundException) throw error;
     if (error instanceof RagDocumentBusyError || error instanceof RagBusyError) {
       throw new HttpException('Document RAG is busy', HttpStatus.TOO_MANY_REQUESTS);
+    }
+    if (error instanceof RagProviderQuotaError) {
+      throw new HttpException('Document provider quota exceeded', HttpStatus.TOO_MANY_REQUESTS);
     }
     if (error instanceof RagPageLimitError) {
       throw new PayloadTooLargeException('PDF exceeds the configured page limit');
@@ -316,15 +370,27 @@ export class DocumentsService {
   }
 
   private get maxUploadBytes() {
-    return this.config.get<number>('RAG_MAX_UPLOAD_BYTES') ?? defaultMaximumBytes;
+    return Number(this.config.get<number>('RAG_MAX_UPLOAD_BYTES') ?? defaultMaximumBytes);
   }
 
   private get maxPages() {
-    return this.config.get<number>('RAG_MAX_PAGES') ?? defaultMaximumPages;
+    return Number(this.config.get<number>('RAG_MAX_PAGES') ?? defaultMaximumPages);
   }
 
-  private get workerTimeoutMs() {
-    return this.config.get<number>('RAG_INDEX_TIMEOUT_MS') ?? 4 * 60_000;
+  private get maxActiveDocuments() {
+    return Number(
+      this.config.get<number>('RAG_MAX_ACTIVE_DOCUMENTS') ?? defaultMaxActiveDocuments,
+    );
+  }
+
+  private get maxUploadsPerDay() {
+    return Number(
+      this.config.get<number>('RAG_MAX_UPLOADS_PER_DAY') ?? defaultMaxUploadsPerDay,
+    );
+  }
+
+  private get retentionHours() {
+    return Number(this.config.get<number>('RAG_RETENTION_HOURS') ?? defaultRetentionHours);
   }
 }
 
@@ -350,4 +416,29 @@ function mapAnswerToDocuments(answer: RagPrivateAnswer, groups: DocumentGroup[])
     return [{ documentId: id, page }];
   });
   return { answer: answer.answer, citations };
+}
+
+function toDocumentView(record: RagDocument, fallbackName?: string): DocumentView {
+  const status = publicDocumentStatus(record.status);
+  const processedPages =
+    status === 'ready'
+      ? (record.processedPages ?? record.totalPages ?? null)
+      : (record.processedPages ?? null);
+  return {
+    id: record.id,
+    name: record.name || fallbackName || '',
+    status,
+    expiresAt: new Date(record.expiresAt).toISOString(),
+    stage: status === 'indexing' ? (record.stage || 'indexing') : null,
+    processedPages,
+    totalPages: record.totalPages ?? null,
+    errorCode: status === 'failed' ? (record.error || 'worker_unavailable') : null,
+  };
+}
+
+function publicDocumentStatus(status: string): DocumentStatus {
+  if (status === 'queued' || status === 'indexing' || status === 'ready' || status === 'failed') {
+    return status;
+  }
+  throw new ServiceUnavailableException('Document RAG is unavailable');
 }
