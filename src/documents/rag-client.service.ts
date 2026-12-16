@@ -25,6 +25,11 @@ const maximumPdfBytes = 5 * 1024 * 1024;
 const maximumPrivateRequestBytes = maximumPdfBytes * 2 + 64 * 1024;
 const maximumPrivateAnswerBytes = 2 * 1024 * 1024;
 const documentIdSchema = z.string().regex(/^[0-9a-f]{64}$/);
+const privateProgressResponseSchema = z.strictObject({
+  stage: z.string().min(1).max(128),
+  processed_pages: z.number().int().min(0).max(100_000).nullable(),
+  total_pages: z.number().int().min(1).max(100_000).nullable(),
+});
 const privateIndexResponseSchema = z.strictObject({
   strategy: z.literal('kg'),
   owner_id: z.string().uuid(),
@@ -61,10 +66,10 @@ const privateErrorSchema = z.strictObject({
     message: z.string().min(1).max(4096),
   }),
 });
-const ragEndpoints = new Set(['v1/config', 'v1/answer', 'v1/index', 'v1/ask']);
+const ragEndpoints = new Set(['v1/config', 'v1/answer', 'v1/index', 'v1/index/progress', 'v1/ask']);
 const localServiceHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
 
-type RagEndpoint = 'v1/config' | 'v1/answer' | 'v1/index' | 'v1/ask';
+type RagEndpoint = 'v1/config' | 'v1/answer' | 'v1/index' | 'v1/index/progress' | 'v1/ask';
 export type RagAnswer = z.infer<typeof answerSchema>;
 export type RagPrivateCitation = {
   documentId: string;
@@ -76,12 +81,18 @@ export type RagPrivateAnswer = {
   answer: string;
   citations: RagPrivateCitation[];
 };
+export type RagIndexProgress = {
+  stage: string;
+  processedPages: number | null;
+  totalPages: number | null;
+};
 export type RagInput =
   | { question: string; pdf: Buffer }
   | { question: string; index: string };
 
 export class RagUnavailableError extends Error {}
 export class RagBusyError extends Error {}
+export class RagProviderQuotaError extends Error {}
 export class RagPageLimitError extends Error {}
 export class RagStaleIndexError extends Error {}
 export class RagWorkerDocumentMissingError extends Error {}
@@ -171,7 +182,7 @@ export class RagClient {
   }
 
   async indexPrivateDocument(
-    input: { ownerId: string; documentId: string; pdf: Buffer },
+    input: { ownerId: string; documentId: string; pdf: Buffer; maxPages?: number },
     signal?: AbortSignal,
   ) {
     if (
@@ -180,7 +191,9 @@ export class RagClient {
       !Buffer.isBuffer(input.pdf) ||
       input.pdf.byteLength === 0 ||
       input.pdf.byteLength > maximumPdfBytes ||
-      !input.pdf.subarray(0, 1024).includes(Buffer.from('%PDF-'))
+      !input.pdf.subarray(0, 1024).includes(Buffer.from('%PDF-')) ||
+      (input.maxPages !== undefined &&
+        (!Number.isInteger(input.maxPages) || input.maxPages < 1 || input.maxPages > 10))
     ) {
       throw new RagUnavailableError();
     }
@@ -188,6 +201,7 @@ export class RagClient {
       owner_id: input.ownerId,
       document_id: input.documentId,
       strategy: 'kg',
+      ...(input.maxPages === undefined ? {} : { max_pages: input.maxPages }),
       pdf_base64: input.pdf.toString('base64'),
     });
     if (Buffer.byteLength(body, 'utf8') > maximumPrivateRequestBytes) {
@@ -217,6 +231,48 @@ export class RagClient {
       throw new RagUnavailableError();
     }
     return { pages: parsed.data.pages, cached: parsed.data.cached };
+  }
+
+  async indexProgress(
+    input: { ownerId: string; documentId: string },
+    signal?: AbortSignal,
+  ): Promise<RagIndexProgress | undefined> {
+    if (
+      !z.string().uuid().safeParse(input.ownerId).success ||
+      !documentIdSchema.safeParse(input.documentId).success
+    ) {
+      throw new RagUnavailableError();
+    }
+    const body = JSON.stringify({
+      owner_id: input.ownerId,
+      document_id: input.documentId,
+    });
+    const response = await this.request(
+      'v1/index/progress',
+      'POST',
+      this.headers(true),
+      body,
+      this.signal(signal, 5_000),
+    ).catch(() => {
+      throw new RagUnavailableError();
+    });
+    if (response.statusCode === 404) {
+      response.destroy();
+      return undefined;
+    }
+    if (response.statusCode !== 200) {
+      await this.readPrivateError(response);
+      throw new RagUnavailableError();
+    }
+    const parsed = privateProgressResponseSchema.safeParse(
+      await this.readJson(response, 64 * 1024),
+    );
+    if (!parsed.success) throw new RagUnavailableError();
+    return {
+      stage: parsed.data.stage,
+      processedPages: parsed.data.processed_pages,
+      totalPages: parsed.data.total_pages,
+    };
   }
 
   async askPrivateDocuments(
@@ -324,6 +380,9 @@ export class RagClient {
     if (!parsed.success) throw new RagUnavailableError();
     const code = parsed.data.error.code;
     if (response.statusCode === 429 && code === 'worker_busy') throw new RagBusyError();
+    if (response.statusCode === 429 && code === 'provider_quota_exceeded') {
+      throw new RagProviderQuotaError();
+    }
     if (
       response.statusCode === 413 &&
       (code === 'pdf_too_large' || code === 'too_many_pages')

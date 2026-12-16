@@ -28,6 +28,9 @@ export function validateEnvironment(env: Record<string, unknown>) {
         .max(maximumUploadBytes)
         .default(5 * 1024 * 1024),
       RAG_MAX_PAGES: z.coerce.number().int().positive().max(10).default(10),
+      RAG_MAX_ACTIVE_DOCUMENTS: z.coerce.number().int().positive().max(20).default(5),
+      RAG_MAX_UPLOADS_PER_DAY: z.coerce.number().int().positive().max(100).default(10),
+      RAG_RETENTION_HOURS: z.coerce.number().int().positive().max(168).default(24),
       RAG_INDEX_TIMEOUT_MS: z.coerce
         .number()
         .int()

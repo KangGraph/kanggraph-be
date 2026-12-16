@@ -1,5 +1,12 @@
-import { Injectable, Logger, OnApplicationBootstrap, OnApplicationShutdown } from '@nestjs/common';
+import {
+  Injectable,
+  Logger,
+  OnApplicationBootstrap,
+  OnApplicationShutdown,
+  Optional,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { FilesService } from '../files/files.service.js';
 import {
   RagDocumentBusyError,
   RagDocumentsRepository,
@@ -31,6 +38,7 @@ export class RagArtifactExpiryService implements OnApplicationBootstrap, OnAppli
     private readonly config: ConfigService,
     private readonly documents: RagDocumentsRepository,
     private readonly artifacts: RagWorkerArtifactsService,
+    @Optional() private readonly files?: FilesService,
   ) {}
 
   onApplicationBootstrap() {
@@ -60,6 +68,40 @@ export class RagArtifactExpiryService implements OnApplicationBootstrap, OnAppli
     }
   }
 
+  async cleanupLockedPrefix(
+    userId: string,
+    contentSha256: string,
+    retryAt: Date,
+  ): Promise<boolean> {
+    if (!ownerPattern.test(userId) || !sha256Pattern.test(contentSha256)) return false;
+    const rows = await this.documents.prefixRecords(userId, contentSha256);
+    const expectedPrefix = `docs/${userId}/${contentSha256}/`;
+    if (rows.length === 0 || rows.some((row) => row.objectPrefix !== expectedPrefix)) {
+      return false;
+    }
+    if (await this.documents.beginCleanup(userId, contentSha256, retryAt) === 0) {
+      return false;
+    }
+    if (await this.documents.hasLiveReference(userId, contentSha256)) {
+      await this.documents.deferCleanup(userId, contentSha256, retryAt);
+      return false;
+    }
+    const deleting = (await this.documents.prefixRecords(userId, contentSha256))
+      .filter((row) => row.status === 'deleting');
+    for (const row of deleting) {
+      if (this.files) await this.files.deleteRagDocumentSource(userId, row.id);
+    }
+    if (this.artifacts.isEnabled()) {
+      const complete = await this.artifacts.deleteExpiredPrefix(userId, contentSha256);
+      if (!complete) {
+        await this.documents.deferCleanup(userId, contentSha256, retryAt);
+        return false;
+      }
+    }
+    await this.documents.completeCleanup(userId, contentSha256);
+    return true;
+  }
+
   private async sweepPrefix(prefix: RagDocumentPrefix, result: RagArtifactSweepResult) {
     const { userId, contentSha256 } = prefix;
     if (!ownerPattern.test(userId) || !sha256Pattern.test(contentSha256)) {
@@ -68,28 +110,10 @@ export class RagArtifactExpiryService implements OnApplicationBootstrap, OnAppli
     }
     const retryAt = new Date(Date.now() + retryDelayMs);
     try {
-      const outcome = await this.documents.withPrefixLocks([prefix], async () => {
-        const rows = await this.documents.prefixRecords(userId, contentSha256);
-        const expectedPrefix = `docs/${userId}/${contentSha256}/`;
-        if (rows.length === 0 || rows.some((row) => row.objectPrefix !== expectedPrefix)) {
-          return 'deferred' as const;
-        }
-        if (await this.documents.beginCleanup(userId, contentSha256, retryAt) === 0) {
-          return 'deferred' as const;
-        }
-        if (await this.documents.hasLiveReference(userId, contentSha256)) {
-          await this.documents.deferCleanup(userId, contentSha256, retryAt);
-          return 'deferred' as const;
-        }
-        const complete = await this.artifacts.deleteExpiredPrefix(userId, contentSha256);
-        if (!complete) {
-          await this.documents.deferCleanup(userId, contentSha256, retryAt);
-          return 'deferred' as const;
-        }
-        await this.documents.completeCleanup(userId, contentSha256);
-        return 'completed' as const;
-      });
-      if (outcome === 'completed') result.completed += 1;
+      const completed = await this.documents.withPrefixLocks([prefix], () =>
+        this.cleanupLockedPrefix(userId, contentSha256, retryAt),
+      );
+      if (completed) result.completed += 1;
       else result.deferred += 1;
     } catch (error) {
       result.failed += 1;

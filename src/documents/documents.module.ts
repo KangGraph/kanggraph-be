@@ -7,6 +7,7 @@ import { DocumentsService } from './documents.service.js';
 import { RagClient } from './rag-client.service.js';
 import { RagDocumentsRepository } from './rag-documents.repository.js';
 import { RagArtifactExpiryService } from './rag-artifact-expiry.service.js';
+import { RagIndexingService } from './rag-indexing.service.js';
 import { RagWorkerArtifactsService } from './rag-worker-artifacts.service.js';
 
 @Module({
@@ -16,6 +17,7 @@ import { RagWorkerArtifactsService } from './rag-worker-artifacts.service.js';
     RagClient,
     RagDocumentsRepository,
     RagWorkerArtifactsService,
+    RagIndexingService,
     RagArtifactExpiryService,
     DocumentsService,
   ],
