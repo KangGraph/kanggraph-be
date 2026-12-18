@@ -533,7 +533,7 @@ describe('DocumentsService', () => {
 
     await expect(service.ask(ownerId, firstId, ' What does it say? ', true)).resolves.toEqual({
       answer: 'The synthetic source states this clearly.',
-      citations: [{ documentId: firstId, page: 1, chunkId: `${sha(firstPdf).slice(0, 12)}-p1-0` }],
+      citations: [{ documentId: firstId, page: 1, chunkId: `${sha(firstPdf).slice(0, 12)}-p1-0`, fileName: 'report.pdf' }],
     });
 
     expect(rag.indexPrivateDocument).not.toHaveBeenCalled();
@@ -573,7 +573,7 @@ describe('DocumentsService', () => {
 
     await expect(service.askMany(ownerId, [firstId, duplicateId], 'Question', true)).resolves.toEqual({
       answer: 'The synthetic source states this clearly.',
-      citations: [{ documentId: firstId, page: 1, chunkId: `${sha(firstPdf).slice(0, 12)}-p1-0` }],
+      citations: [{ documentId: firstId, page: 1, chunkId: `${sha(firstPdf).slice(0, 12)}-p1-0`, fileName: 'report.pdf' }],
     });
 
     expect(repository.withPrefixLocks).toHaveBeenCalledWith(
@@ -600,8 +600,8 @@ describe('DocumentsService', () => {
     await expect(service.askMany(ownerId, [firstId, secondId], 'Question', true)).resolves.toEqual({
       answer: 'The synthetic source states this clearly.',
       citations: [
-        { documentId: firstId, page: 1, chunkId: `${sha(firstPdf).slice(0, 12)}-p1-0` },
-        { documentId: secondId, page: 1, chunkId: `${sha(secondPdf).slice(0, 12)}-p1-0` },
+        { documentId: firstId, page: 1, chunkId: `${sha(firstPdf).slice(0, 12)}-p1-0`, fileName: 'report.pdf' },
+        { documentId: secondId, page: 1, chunkId: `${sha(secondPdf).slice(0, 12)}-p1-0`, fileName: 'report.pdf' },
       ],
     });
     expect(rag.indexPrivateDocument).not.toHaveBeenCalled();
@@ -611,6 +611,74 @@ describe('DocumentsService', () => {
       question: 'Question',
       strategy: 'kg',
     });
+  });
+
+  it('supports five full 5 MiB PDFs in one cross-document ask with same-page file names and no worker file names', async () => {
+    const maxBytes = 5 * 1024 * 1024;
+    const ids = Array.from(
+      { length: 5 },
+      (_, index) => `${index + 1}2345678-1234-4234-8234-123456789abc`,
+    );
+    const pdfs = ids.map((_, index) => {
+      const pdf = Buffer.alloc(maxBytes, 0);
+      Buffer.from(`%PDF-1.4\nSynthetic full ${index}\n`).copy(pdf, 0);
+      Buffer.from('\n%%EOF').copy(pdf, maxBytes - 6);
+      return pdf;
+    });
+    const hashes = pdfs.map((pdf) => sha(pdf));
+    const records = ids.map((id, index) =>
+      record(id, pdfs[index]!, {
+        name: `doc-${index + 1}.pdf`,
+        readyStrategies: ['kg', 'vector'],
+      }),
+    );
+    const { rag, fileBodies, service } = setup(records);
+    ids.forEach((id, index) => fileBodies.set(id, pdfs[index]!));
+    rag.askPrivateDocuments.mockImplementationOnce(
+      async ({ documentIds }: { documentIds: string[] }) => ({
+        answer: 'All five agree.',
+        citations: documentIds.map((documentId) => ({
+          documentId,
+          page: 1,
+          chunkId: `${documentId.slice(0, 12)}-p1-0`,
+        })),
+      }),
+    );
+
+    const answer = await service.askMany(ownerId, ids, 'Compare all five', true, 'hybrid');
+
+    expect(answer.answer).toBe('All five agree.');
+    expect(answer.citations).toHaveLength(5);
+    answer.citations.forEach((citation, index) => {
+      expect(citation).toEqual({
+        documentId: ids[index],
+        page: 1,
+        chunkId: `${hashes[index]!.slice(0, 12)}-p1-0`,
+        fileName: `doc-${index + 1}.pdf`,
+      });
+    });
+    expect(rag.askPrivateDocuments).toHaveBeenCalledWith({
+      ownerId,
+      documentIds: hashes,
+      question: 'Compare all five',
+      strategy: 'hybrid',
+    });
+    const workerRequest = JSON.stringify(rag.askPrivateDocuments.mock.calls.at(-1));
+    expect(workerRequest).not.toContain('doc-');
+    expect(workerRequest).not.toContain('.pdf');
+  });
+
+  it('rejects more than five selected documents before worker calls', async () => {
+    const ids = Array.from(
+      { length: 6 },
+      (_, index) => `${index + 1}2345678-1234-4234-8234-123456789abc`,
+    );
+    const { rag, service } = setup();
+
+    await expect(service.askMany(ownerId, ids, 'Question', true)).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    expect(rag.askPrivateDocuments).not.toHaveBeenCalled();
   });
 
   it('does not reindex missing worker artifacts on ask', async () => {
@@ -676,6 +744,60 @@ describe('DocumentsService', () => {
     expect(rag.askPrivateDocuments).not.toHaveBeenCalled();
   });
 
+  it('rejects mixed ownership and expiry across selected documents before worker calls', async () => {
+    const foreignId = '92345678-1234-4234-8234-123456789abc';
+    const foreign = record(foreignId, secondPdf, {
+      userId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    });
+    const owned = setup([record(firstId, firstPdf), foreign]);
+
+    await expect(
+      owned.service.askMany(ownerId, [firstId, foreignId], 'Question', true),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(owned.rag.askPrivateDocuments).not.toHaveBeenCalled();
+
+    const expired = record(secondId, secondPdf, {
+      expiresAt: new Date(Date.now() - 1000),
+    });
+    const mixedExpiry = setup([record(firstId, firstPdf), expired]);
+    const error = await mixedExpiry.service
+      .askMany(ownerId, [firstId, secondId], 'Question', true)
+      .catch((failure) => failure);
+    expect(error).toBeInstanceOf(HttpException);
+    expect((error as HttpException).getStatus()).toBe(410);
+    expect(mixedExpiry.rag.askPrivateDocuments).not.toHaveBeenCalled();
+  });
+
+  it('accepts KG across mixed readiness and rejects vector or hybrid unless every document is ready', async () => {
+    const kgOnly = record(firstId, firstPdf, {
+      name: 'kg.pdf',
+      readyStrategies: ['kg'],
+    });
+    const dual = record(secondId, secondPdf, {
+      name: 'dual.pdf',
+      readyStrategies: ['kg', 'vector'],
+    });
+    const { rag, service } = setup([kgOnly, dual]);
+
+    const answer = await service.askMany(ownerId, [firstId, secondId], 'Question', true, 'kg');
+    expect(answer.citations.map((citation) => citation.fileName)).toEqual(['kg.pdf', 'dual.pdf']);
+    expect(rag.askPrivateDocuments).toHaveBeenLastCalledWith({
+      ownerId,
+      documentIds: [sha(firstPdf), sha(secondPdf)],
+      question: 'Question',
+      strategy: 'kg',
+    });
+
+    for (const strategy of ['vector', 'hybrid'] as const) {
+      const error = await service
+        .askMany(ownerId, [firstId, secondId], 'Question', true, strategy)
+        .catch((failure) => failure);
+      expect(error, strategy).toBeInstanceOf(HttpException);
+      expect((error as HttpException).getStatus(), strategy).toBe(409);
+    }
+    expect(rag.askPrivateDocuments).toHaveBeenCalledTimes(1);
+  });
+
   it('authorizes ready retrieval strategies and keeps legacy ready records KG-only', async () => {
     const legacy = record(firstId, firstPdf);
     const vectorReady = record(secondId, secondPdf, { readyStrategies: ['vector', 'kg'] });
@@ -695,7 +817,7 @@ describe('DocumentsService', () => {
     );
     await expect(service.ask(ownerId, secondId, 'Question', true, 'vector')).resolves.toEqual({
       answer: 'The synthetic source states this clearly.',
-      citations: [{ documentId: secondId, page: 1, chunkId: `${sha(secondPdf).slice(0, 12)}-p1-0` }],
+      citations: [{ documentId: secondId, page: 1, chunkId: `${sha(secondPdf).slice(0, 12)}-p1-0`, fileName: 'report.pdf' }],
     });
     expect(rag.askPrivateDocuments).toHaveBeenLastCalledWith({
       ownerId,
@@ -719,6 +841,30 @@ describe('DocumentsService', () => {
       question: 'Question',
       strategy: 'hybrid',
     });
+  });
+
+  it('allows a vector-only ready document to be asked with vector and rejects unsupported strategies', async () => {
+    const vectorOnly = record(firstId, firstPdf, {
+      name: 'vector.pdf',
+      readyStrategies: ['vector'],
+    });
+    const { rag, service } = setup([vectorOnly]);
+
+    await expect(service.ask(ownerId, firstId, 'Question', true, 'vector')).resolves.toMatchObject({
+      citations: [expect.objectContaining({ fileName: 'vector.pdf' })],
+    });
+    expect(rag.askPrivateDocuments).toHaveBeenLastCalledWith({
+      ownerId,
+      documentIds: [sha(firstPdf)],
+      question: 'Question',
+      strategy: 'vector',
+    });
+    for (const strategy of ['kg', 'hybrid'] as const) {
+      const error = await service.ask(ownerId, firstId, 'Question', true, strategy).catch((failure) => failure);
+      expect(error, strategy).toBeInstanceOf(HttpException);
+      expect((error as HttpException).getStatus(), strategy).toBe(409);
+    }
+    expect(rag.askPrivateDocuments).toHaveBeenCalledTimes(1);
   });
 
   it('requires both index strategies on every document for hybrid and ignores stored hybrid values', async () => {
@@ -767,10 +913,10 @@ describe('DocumentsService', () => {
     const events: unknown[] = [];
     for await (const event of session.events) events.push(event);
     expect(events).toEqual([
-      { type: 'retrieval', sources: [{ documentId: firstId, page: 1, chunkId }] },
+      { type: 'retrieval', sources: [{ documentId: firstId, page: 1, chunkId, fileName: 'report.pdf' }] },
       { type: 'delta', text: 'Hel' },
       { type: 'delta', text: 'lo' },
-      { type: 'answer', answer: { answer: 'Hello', citations: [{ documentId: firstId, page: 1, chunkId }] } },
+      { type: 'answer', answer: { answer: 'Hello', citations: [{ documentId: firstId, page: 1, chunkId, fileName: 'report.pdf' }] } },
     ]);
     expect(cancel).toHaveBeenCalledOnce();
     expect(lockReleases[0]).toHaveBeenCalledOnce();

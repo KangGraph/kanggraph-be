@@ -500,7 +500,7 @@ suite('Private worker backend integration', () => {
     expect(textIndex).toBeGreaterThan(retrievalIndex);
     expect(answerChunks[retrievalIndex]).toMatchObject({
       transient: true,
-      data: { sources: [{ documentId: uploaded.id, page: 1, chunkId }] },
+      data: { sources: [{ documentId: uploaded.id, page: 1, chunkId, fileName: 'synthetic.pdf' }] },
     });
     expect(
       answerChunks
@@ -510,7 +510,7 @@ suite('Private worker backend integration', () => {
     ).toBe('Synthetic evidence says the answer is 42.');
     expect(answer.text).not.toContain(digest);
     expect(answer.text).toContain(cropPath);
-    expect(answer.text).toContain('"title":"Page 1"');
+    expect(answer.text).toContain('"title":"synthetic.pdf · Page 1"');
     expect(workerRequests.filter(({ path }) => path === '/v1/ask').at(-1)?.body).toMatchObject({
       owner_id: ownerUserId,
       document_ids: [digest],
@@ -523,9 +523,47 @@ suite('Private worker backend integration', () => {
       .reverse()
       .find((message) => message.role === 'assistant');
     expect(assistant?.parts).toEqual(expect.arrayContaining([
-      expect.objectContaining({ type: 'source-url', title: 'Page 1', url: cropPath }),
+      expect.objectContaining({ type: 'source-url', title: 'synthetic.pdf · Page 1', url: cropPath }),
       expect.objectContaining({ type: 'text', text: 'Synthetic evidence says the answer is 42.' }),
     ]));
+
+    const sharedChatId = (await owner.post('/api/v1/chats').expect(201)).body.chat.id as string;
+    const sharedShare = await owner.post(`/api/v1/chats/${sharedChatId}/share`).expect(201);
+    const sharedToken = sharedShare.body.shareId as string;
+    await request(app.getHttpServer()).get(`/api/v1/shared/${sharedToken}`).expect(200);
+    await stream(owner, sharedChatId, [uploaded.id]).expect(200);
+    await request(app.getHttpServer()).get(`/api/v1/shared/${sharedToken}`).expect(404);
+
+    const deniedShare = await owner.post(`/api/v1/chats/${ownerChatId}/share`).expect(403);
+    expect(deniedShare.body).toEqual({
+      code: 'private_document_chat',
+      message: 'Document chats cannot be shared',
+    });
+    const deniedVisibility = await owner
+      .patch(`/api/v1/chats/${ownerChatId}`)
+      .send({ visibility: 'public' })
+      .expect(403);
+    expect(deniedVisibility.body).toMatchObject({ code: 'private_document_chat' });
+
+    const historicalChatId = (await owner.post('/api/v1/chats').expect(201)).body.chat.id as string;
+    const historicalShare = await owner.post(`/api/v1/chats/${historicalChatId}/share`).expect(201);
+    await database.query(
+      `INSERT INTO messages(chat_id,role,parts) VALUES($1,'assistant',$2::jsonb)`,
+      [
+        historicalChatId,
+        JSON.stringify([
+          {
+            type: 'source-url',
+            sourceId: 'historical-citation',
+            url: '/api/v1/documents/00000000-0000-4000-8000-000000000000/crop?page=1&chunkId=000000000000-p1-0',
+            title: 'Page 1',
+          },
+        ]),
+      ],
+    );
+    await request(app.getHttpServer())
+      .get(`/api/v1/shared/${historicalShare.body.shareId as string}`)
+      .expect(404);
 
     const vectorAnswer = await stream(owner, ownerChatId, [uploaded.id], true, 'vector').expect(200);
     expect(
@@ -630,6 +668,61 @@ suite('Private worker backend integration', () => {
     expect(expiredRows.rows.map(({ status }) => status)).toEqual(['expired', 'expired']);
     const artifactService = app.get(RagWorkerArtifactsService);
     expect(artifactService.isEnabled()).toBe(true);
+  }, 60_000);
+
+  it('answers across two PDFs cited on the same page with trusted file names and per-document crops', async () => {
+    const firstPdf = Buffer.from('%PDF-1.4\nSynthetic multi-document first evidence.\n%%EOF');
+    const secondPdf = Buffer.from('%PDF-1.4\nSynthetic multi-document second evidence.\n%%EOF');
+    const firstDigest = createHash('sha256').update(firstPdf).digest('hex');
+    const secondDigest = createHash('sha256').update(secondPdf).digest('hex');
+    const first = await uploadPdf(owner, firstPdf, 'multi-a.pdf');
+    const second = await uploadPdf(owner, secondPdf, 'multi-b.pdf');
+    try {
+      await waitForDocument(owner, first.id, 'ready');
+      await waitForDocument(owner, second.id, 'ready');
+      const chatId = (await owner.post('/api/v1/chats').expect(201)).body.chat.id as string;
+      const response = await owner.post(`/api/v1/chats/${chatId}/stream`).send({
+        messages: [{
+          id: randomUUID(),
+          role: 'user',
+          parts: [{ type: 'text', text: 'Compare both documents on page one.' }],
+        }],
+        modelId: 'synthetic-model',
+        ragDocumentIds: [first.id, second.id],
+        acceptProcessing: true,
+      }).expect(200);
+      const chunks = uiStreamChunks(response.text);
+      expect(chunks.filter((chunk) => chunk.type === 'error')).toHaveLength(0);
+      const firstChunk = `${firstDigest.slice(0, 12)}-p1-0`;
+      const secondChunk = `${secondDigest.slice(0, 12)}-p1-0`;
+      const firstCrop = `/api/v1/documents/${first.id}/crop?page=1&chunkId=${encodeURIComponent(firstChunk)}`;
+      const secondCrop = `/api/v1/documents/${second.id}/crop?page=1&chunkId=${encodeURIComponent(secondChunk)}`;
+      expect(chunks.find((chunk) => chunk.type === 'data-retrieval')).toMatchObject({
+        transient: true,
+        data: {
+          sources: [
+            { documentId: first.id, page: 1, chunkId: firstChunk, fileName: 'multi-a.pdf' },
+            { documentId: second.id, page: 1, chunkId: secondChunk, fileName: 'multi-b.pdf' },
+          ],
+        },
+      });
+      expect(response.text).toContain('"title":"multi-a.pdf · Page 1"');
+      expect(response.text).toContain('"title":"multi-b.pdf · Page 1"');
+      expect(response.text).toContain(firstCrop);
+      expect(response.text).toContain(secondCrop);
+      const lastAsk = workerRequests.filter(({ path }) => path === '/v1/ask').at(-1)?.body;
+      expect(lastAsk).toMatchObject({
+        owner_id: ownerUserId,
+        document_ids: [firstDigest, secondDigest],
+        strategy: 'kg',
+        stream: true,
+      });
+      expect(JSON.stringify(lastAsk)).not.toContain('multi-a.pdf');
+      expect(JSON.stringify(lastAsk)).not.toContain('multi-b.pdf');
+    } finally {
+      await owner.delete(`/api/v1/documents/${first.id}`).catch(() => undefined);
+      await owner.delete(`/api/v1/documents/${second.id}`).catch(() => undefined);
+    }
   }, 60_000);
 
   it('enforces a per-user chat rate limit with a safe 429 and Retry-After before paid work', async () => {

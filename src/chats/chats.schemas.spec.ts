@@ -109,6 +109,9 @@ describe('streamSchema', () => {
     expect(streamSchema.safeParse({ ...base, ragDocumentIds: [first, first], acceptProcessing: true }).success).toBe(false);
     expect(streamSchema.safeParse({ ...base, ragDocumentId: first, ragDocumentIds: [second], acceptProcessing: true }).success).toBe(false);
     expect(streamSchema.safeParse({ ...base, ragDocumentIds: [first] }).success).toBe(false);
+    expect(streamSchema.safeParse({ ...base, ragDocumentIds: [first], acceptProcessing: true }).success).toBe(true);
+    expect(streamSchema.safeParse({ ...base, ragDocumentIds: Array.from({ length: 5 }, (_, index) => `${index + 1}2345678-1234-4234-8234-123456789abc`), acceptProcessing: true }).success).toBe(true);
+    expect(streamSchema.safeParse({ ...base, ragDocumentIds: Array.from({ length: 6 }, (_, index) => `${index + 1}2345678-1234-4234-8234-123456789abc`), acceptProcessing: true }).success).toBe(false);
     expect(streamSchema.safeParse({ ...base, ragDocumentIds: Array.from({ length: 9 }, (_, index) => `${index}2345678-1234-4234-8234-123456789abc`), acceptProcessing: true }).success).toBe(false);
   });
 });
