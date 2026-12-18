@@ -254,7 +254,7 @@ describe('ChatsService', () => {
       undefined,
       true,
       [firstDocumentId, secondDocumentId],
-      'vector',
+      'hybrid',
     );
     const stream = await response.text();
 
@@ -263,7 +263,7 @@ describe('ChatsService', () => {
       [firstDocumentId, secondDocumentId],
       'Compare them',
       true,
-      'vector',
+      'hybrid',
     );
     expect(stream).toContain(
       `/api/v1/documents/${secondDocumentId}/crop?page=4&chunkId=${encodeURIComponent(secondChunkId)}`,
@@ -503,7 +503,7 @@ describe('ChatsService', () => {
     const { documents, service } = setup();
 
     await expect(
-      service.stream('c1', 'u1', [userMessage('Question')], 'm1', firstDocumentId, true, undefined, 'hybrid' as never),
+      service.stream('c1', 'u1', [userMessage('Question')], 'm1', firstDocumentId, true, undefined, 'unsupported' as never),
     ).rejects.toBeInstanceOf(BadRequestException);
     expect(documents.openAskMany).not.toHaveBeenCalled();
   });

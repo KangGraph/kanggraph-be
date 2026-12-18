@@ -533,7 +533,7 @@ describe('DocumentsService', () => {
 
     const listed = await service.list(ownerId);
     expect(listed.find((item) => item.id === firstId)?.readyStrategies).toEqual(['kg']);
-    expect(listed.find((item) => item.id === secondId)?.readyStrategies).toEqual(['kg', 'vector']);
+    expect(listed.find((item) => item.id === secondId)?.readyStrategies).toEqual(['kg', 'vector', 'hybrid']);
 
     const denied = await service.ask(ownerId, firstId, 'Question', true, 'vector').catch((error) => error);
     expect(denied).toBeInstanceOf(HttpException);
@@ -553,7 +553,41 @@ describe('DocumentsService', () => {
       question: 'Question',
       strategy: 'vector',
     });
-    await expect(service.ask(ownerId, firstId, 'Question', true, 'hybrid' as never)).rejects.toBeInstanceOf(BadRequestException);
+    const hybridDenied = await service.ask(ownerId, firstId, 'Question', true, 'hybrid').catch((error) => error);
+    expect(hybridDenied).toBeInstanceOf(HttpException);
+    expect((hybridDenied as HttpException).getStatus()).toBe(409);
+
+    rag.askPrivateDocuments.mockImplementationOnce(async ({ documentIds }: { documentIds: string[] }) =>
+      groundedAnswer(documentIds),
+    );
+    await expect(service.ask(ownerId, secondId, 'Question', true, 'hybrid')).resolves.toMatchObject({
+      answer: 'The synthetic source states this clearly.',
+    });
+    expect(rag.askPrivateDocuments).toHaveBeenLastCalledWith({
+      ownerId,
+      documentIds: [sha(secondPdf)],
+      question: 'Question',
+      strategy: 'hybrid',
+    });
+  });
+
+  it('requires both index strategies on every document for hybrid and ignores stored hybrid values', async () => {
+    const bothReady = record(firstId, firstPdf, { readyStrategies: ['kg', 'vector'] });
+    const kgOnly = record(secondId, secondPdf, { readyStrategies: ['kg'] });
+    const { rag, service } = setup([bothReady, kgOnly]);
+
+    const mixedError = await service.askMany(ownerId, [firstId, secondId], 'Question', true, 'hybrid').catch((error) => error);
+    expect(mixedError).toBeInstanceOf(HttpException);
+    expect((mixedError as HttpException).getStatus()).toBe(409);
+    expect(rag.askPrivateDocuments).not.toHaveBeenCalled();
+
+    const hybridOnly = record(firstId, firstPdf, { readyStrategies: ['hybrid'] as never });
+    const hybridOnlySetup = setup([hybridOnly]);
+    expect((await hybridOnlySetup.service.list(ownerId))[0]?.readyStrategies).toEqual([]);
+    const storedHybridError = await hybridOnlySetup.service.ask(ownerId, firstId, 'Question', true, 'hybrid').catch((error) => error);
+    expect(storedHybridError).toBeInstanceOf(HttpException);
+    expect((storedHybridError as HttpException).getStatus()).toBe(409);
+    expect(hybridOnlySetup.rag.askPrivateDocuments).not.toHaveBeenCalled();
   });
 
   it('streams mapped retrieval, delta, and terminal events while holding and releasing prefix locks', async () => {
@@ -572,11 +606,11 @@ describe('DocumentsService', () => {
       })(),
     });
 
-    const session = await service.openAskMany(ownerId, [firstId], 'Question', true, 'vector');
+    const session = await service.openAskMany(ownerId, [firstId], 'Question', true, 'hybrid');
     expect(repository.acquirePrefixLocks).toHaveBeenCalledWith([{ userId: ownerId, contentSha256: hash }]);
     expect(lockReleases[0]).not.toHaveBeenCalled();
     expect(rag.openPrivateAsk).toHaveBeenCalledWith(
-      { ownerId, documentIds: [hash], question: 'Question', strategy: 'vector' },
+      { ownerId, documentIds: [hash], question: 'Question', strategy: 'hybrid' },
       expect.any(AbortSignal),
     );
 

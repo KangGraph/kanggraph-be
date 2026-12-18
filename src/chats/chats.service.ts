@@ -8,7 +8,7 @@ import { FilesService } from '../files/files.service.js';
 import { stepCountIs } from 'ai';
 import { weatherTool } from '../ai/weather.js';
 import { DocumentsService, type DocumentAnswer } from '../documents/documents.service.js';
-import type { RagStrategy } from '../documents/rag-client.service.js';
+import type { RagAskStrategy } from '../documents/rag-client.service.js';
 
 @Injectable()
 export class ChatsService {
@@ -22,7 +22,7 @@ export class ChatsService {
   async vote(owner:string,chatId:string,messageId:string,vote:'up'|'down'){if(!await this.repository.findOwned(owner,chatId))throw new NotFoundException('Chat not found');if(!await this.repository.upsertVote(owner,chatId,messageId,vote==='up'?1:-1))throw new NotFoundException('Message not found');}
   async share(owner:string,id:string){const token=randomBytes(18).toString('base64url');if(!await this.repository.createShare(owner,id,token))throw new NotFoundException('Chat not found');return token;}
   async shared(token:string){const chat=await this.repository.findShared(token);if(!chat)throw new NotFoundException('Chat not found');return {chat,messages:await this.repository.messages(chat.id)};}
-  async stream(chatId:string,owner:string,messages:UIMessage[],modelId:string,ragDocumentId?:string,acceptProcessing?:boolean,ragDocumentIds?:string[],ragStrategy:RagStrategy='kg'):Promise<Response>{
+  async stream(chatId:string,owner:string,messages:UIMessage[],modelId:string,ragDocumentId?:string,acceptProcessing?:boolean,ragDocumentIds?:string[],ragStrategy:RagAskStrategy='kg'):Promise<Response>{
     const startedAt=Date.now();
     if(!await this.repository.findOwned(owner,chatId))throw new NotFoundException('Chat not found');
     if(ragDocumentId&&ragDocumentIds)throw new BadRequestException('Choose one document selection field');
@@ -49,15 +49,15 @@ export class ChatsService {
     return result.toUIMessageStreamResponse({originalMessages:messages,onFinish:async({responseMessage,outcome})=>{try{await this.repository.saveMessage(chatId,'assistant',responseMessage.parts);}finally{this.logSafeStream('ordinary',outcome.status==='completed'?'completed':'failed',startedAt);}}});
   }
 
-  private logSafeStream(mode:'ordinary'|'document',outcome:'completed'|'failed',startedAt:number,strategy?:RagStrategy){
+  private logSafeStream(mode:'ordinary'|'document',outcome:'completed'|'failed',startedAt:number,strategy?:RagAskStrategy){
     this.logger.log(JSON.stringify({event:'chat_stream',mode,outcome,...(strategy?{strategy}:{}),latencyMs:Math.max(0,Date.now()-startedAt),costUsd:null}));
   }
 
-  private async streamWithDocuments(chatId:string,owner:string,messages:UIMessage[],modelId:string,documentIds:string[],acceptProcessing:boolean,ragStrategy:RagStrategy,startedAt:number):Promise<Response>{
+  private async streamWithDocuments(chatId:string,owner:string,messages:UIMessage[],modelId:string,documentIds:string[],acceptProcessing:boolean,ragStrategy:RagAskStrategy,startedAt:number):Promise<Response>{
     const latest=messages.at(-1);
     const question=latest?.parts.filter((part):part is typeof part & {text:string}=>part.type==='text'&&'text' in part&&typeof part.text==='string').map(part=>part.text).join(' ').trim();
     if(!latest||latest.role!=='user'||!question)throw new BadRequestException('A document question must include text');
-    if(ragStrategy!=='kg'&&ragStrategy!=='vector')throw new BadRequestException('Unsupported document retrieval strategy');
+    if(ragStrategy!=='kg'&&ragStrategy!=='vector'&&ragStrategy!=='hybrid')throw new BadRequestException('Unsupported document retrieval strategy');
     const session=await this.documents.openAskMany(owner,documentIds,question,acceptProcessing,ragStrategy);
     try{
       await this.repository.setModel(owner,chatId,modelId);

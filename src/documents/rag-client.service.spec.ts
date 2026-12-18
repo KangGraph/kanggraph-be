@@ -443,6 +443,40 @@ describe('RagClient', () => {
     }
   });
 
+  it('forwards hybrid for buffered and streaming asks while accepting legacy terminal-only NDJSON', async () => {
+    const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const documentId = createHash('sha256').update('%PDF-1.4\nhybrid\n%%EOF').digest('hex');
+    const chunkId = `${documentId.slice(0, 12)}-p1-0`;
+    const citation = { document_id: documentId, page: 1, chunk_id: chunkId };
+    const answer = { strategy: 'hybrid', document_ids: [documentId], answer: 'Hybrid answer.', citations: [citation] };
+    const bodies: Array<Record<string, unknown>> = [];
+    let legacy = false;
+    const { client, server } = await startServer(async (request, response) => {
+      bodies.push(JSON.parse(await bodyText(request)) as Record<string, unknown>);
+      response.setHeader('Content-Type', 'application/x-ndjson');
+      if (!legacy) response.write(`${JSON.stringify({ type: 'retrieval', data: { sources: [citation] } })}\n`);
+      response.end(`${JSON.stringify({ type: 'answer', data: answer })}\n`);
+    });
+    const input = { ownerId, documentIds: [documentId], question: 'Question', strategy: 'hybrid' as const };
+
+    try {
+      await expect(client.askPrivateDocuments(input)).resolves.toEqual({
+        answer: 'Hybrid answer.',
+        citations: [{ documentId, page: 1, chunkId }],
+      });
+      expect(bodies[0]).toMatchObject({ strategy: 'hybrid', stream: true });
+
+      legacy = true;
+      const stream = await client.openPrivateAsk(input);
+      const events: string[] = [];
+      for await (const event of stream.events) events.push(event.type);
+      expect(events).toEqual(['answer']);
+      expect(bodies[1]).toMatchObject({ strategy: 'hybrid', stream: true });
+    } finally {
+      await stopServer(server);
+    }
+  });
+
   it('lights up events before the terminal answer and rejects malformed stream order', async () => {
     const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     const documentId = createHash('sha256').update('%PDF-1.4\norder\n%%EOF').digest('hex');
