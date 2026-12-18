@@ -6,7 +6,8 @@ const lockKey = (ownerId: string, sha256: string) => `private-worker:${ownerId}:
 const documentColumns = `id, user_id AS "userId", name, content_sha256 AS "contentSha256",
   object_prefix AS "objectPrefix", status, stage, managed_by AS "managedBy",
   expires_at AS "expiresAt", total_pages AS "totalPages",
-  processed_pages AS "processedPages", ready_strategies AS "readyStrategies", error,
+  processed_pages AS "processedPages", reserved_pages AS "reservedPages",
+  ready_strategies AS "readyStrategies", error,
   lease_expires_at AS "leaseExpiresAt", attempts, created_at AS "createdAt"`;
 
 export type RagStrategy = 'kg' | 'vector';
@@ -23,6 +24,7 @@ export type RagDocument = {
   expiresAt: Date;
   totalPages: number | null;
   processedPages?: number | null;
+  reservedPages?: number;
   readyStrategies?: RagStrategy[] | null;
   error?: string | null;
   leaseExpiresAt: Date | null;
@@ -42,7 +44,7 @@ export type RagPrefixRecord = {
 
 export class RagDocumentBusyError extends Error {}
 export class RagUploadQuotaError extends Error {
-  constructor(readonly reason: 'active' | 'daily') {
+  constructor(readonly reason: 'active' | 'daily' | 'pages') {
     super('Document upload quota exceeded');
   }
 }
@@ -80,6 +82,25 @@ export class RagDocumentsRepository {
       [PRIVATE_WORKER_MANAGED_BY, userId],
     );
     return rows as RagDocument[];
+  }
+
+  async dailyUsageOwned(userId: string): Promise<{ uploads: number; pages: number }> {
+    const { rows } = await this.db.query(
+      `SELECT
+         (SELECT count(*)::int
+          FROM rag_documents
+          WHERE managed_by = $1 AND user_id = $2
+            AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS uploads,
+         (SELECT COALESCE(sum(reserved_pages), 0)::int
+          FROM rag_documents
+          WHERE managed_by = $1 AND user_id = $2
+            AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS pages`,
+      [PRIVATE_WORKER_MANAGED_BY, userId],
+    );
+    return {
+      uploads: Number(rows[0]?.uploads ?? 0),
+      pages: Number(rows[0]?.pages ?? 0),
+    };
   }
 
   async acquirePrefixLocks(
@@ -148,7 +169,8 @@ export class RagDocumentsRepository {
        RETURNING d.id, d.user_id AS "userId", d.name, d.content_sha256 AS "contentSha256",
          d.object_prefix AS "objectPrefix", d.status, d.stage, d.managed_by AS "managedBy",
          d.expires_at AS "expiresAt", d.total_pages AS "totalPages",
-         d.processed_pages AS "processedPages", d.ready_strategies AS "readyStrategies", d.error,
+         d.processed_pages AS "processedPages", d.reserved_pages AS "reservedPages",
+         d.ready_strategies AS "readyStrategies", d.error,
          d.lease_expires_at AS "leaseExpiresAt", d.attempts, d.created_at AS "createdAt"`,
       [leaseToken, leaseExpiresAt, PRIVATE_WORKER_MANAGED_BY],
     );

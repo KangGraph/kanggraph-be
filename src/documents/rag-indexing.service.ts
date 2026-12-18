@@ -18,14 +18,18 @@ import {
   RagDocumentsRepository,
   type RagDocument,
 } from './rag-documents.repository.js';
+import {
+  RAG_DEFAULT_MAX_PAGES,
+  RAG_MAX_UPLOAD_BYTES_CEILING,
+} from './rag-limits.js';
 
 const queuePollIntervalMs = 1_000;
 const progressPollIntervalMs = 500;
 const leaseGraceMs = 60_000;
 const retryBaseDelayMs = 500;
 const retryMaxDelayMs = 10_000;
-const defaultMaximumBytes = 5 * 1024 * 1024;
-const defaultMaximumPages = 10;
+const defaultMaximumBytes = RAG_MAX_UPLOAD_BYTES_CEILING;
+const defaultMaximumPages = RAG_DEFAULT_MAX_PAGES;
 
 @Injectable()
 export class RagIndexingService implements OnApplicationBootstrap, OnApplicationShutdown {
@@ -85,6 +89,15 @@ export class RagIndexingService implements OnApplicationBootstrap, OnApplication
     return true;
   }
 
+  // Legacy rows created before daily page reservations must not reach a paid provider uncharged.
+  private hasValidReservation(document: RagDocument) {
+    return (
+      Number.isInteger(document.reservedPages) &&
+      (document.reservedPages ?? 0) >= 1 &&
+      (document.reservedPages ?? 0) <= this.maxPages
+    );
+  }
+
   private async runLoop() {
     if (this.stopped || this.running || !this.isAvailable()) return;
     this.running = true;
@@ -103,6 +116,12 @@ export class RagIndexingService implements OnApplicationBootstrap, OnApplication
     const controller = new AbortController();
     this.activeJobs.set(document.id, { controller, leaseToken });
     try {
+      if (!this.hasValidReservation(document)) {
+        const errorCode =
+          (document.reservedPages ?? 0) > this.maxPages ? 'too_many_pages' : 'quota_exceeded';
+        await this.failIndexing(document, leaseToken, errorCode);
+        return;
+      }
       let file: Awaited<ReturnType<FilesService['getOwned']>>;
       try {
         file = await this.files.getOwned(document.userId, document.id);

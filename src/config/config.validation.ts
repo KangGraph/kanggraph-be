@@ -1,12 +1,18 @@
 import { z } from 'zod';
 import { FILES_BUCKET } from '../files/files.service.js';
+import {
+  RAG_DEFAULT_MAX_PAGES,
+  RAG_DEFAULT_MAX_PAGES_PER_DAY,
+  RAG_MAX_PAGES_CEILING,
+  RAG_MAX_PAGES_PER_DAY_CEILING,
+  RAG_MAX_UPLOAD_BYTES_CEILING,
+} from '../documents/rag-limits.js';
 
 const optionalEnvironmentString = z.preprocess(
   (value) =>
     typeof value === 'string' && value.trim() === '' ? undefined : value,
   z.string().trim().min(1).optional(),
 );
-const maximumUploadBytes = 5 * 1024 * 1024;
 
 export function validateEnvironment(env: Record<string, unknown>) {
   return z
@@ -41,9 +47,20 @@ export function validateEnvironment(env: Record<string, unknown>) {
         .number()
         .int()
         .positive()
-        .max(maximumUploadBytes)
-        .default(5 * 1024 * 1024),
-      RAG_MAX_PAGES: z.coerce.number().int().positive().max(10).default(10),
+        .max(RAG_MAX_UPLOAD_BYTES_CEILING)
+        .default(RAG_MAX_UPLOAD_BYTES_CEILING),
+      RAG_MAX_PAGES: z.coerce
+        .number()
+        .int()
+        .positive()
+        .max(RAG_MAX_PAGES_CEILING)
+        .default(RAG_DEFAULT_MAX_PAGES),
+      RAG_MAX_PAGES_PER_DAY: z.coerce
+        .number()
+        .int()
+        .positive()
+        .max(RAG_MAX_PAGES_PER_DAY_CEILING)
+        .default(RAG_DEFAULT_MAX_PAGES_PER_DAY),
       RAG_MAX_ACTIVE_DOCUMENTS: z.coerce.number().int().positive().max(20).default(5),
       RAG_MAX_UPLOADS_PER_DAY: z.coerce.number().int().positive().max(100).default(10),
       RAG_RETENTION_HOURS: z.coerce.number().int().positive().max(168).default(24),

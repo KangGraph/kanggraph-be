@@ -30,6 +30,7 @@ function claimedRecord(options: Partial<RagDocument> = {}): RagDocument {
     expiresAt: new Date(Date.now() + 60_000),
     totalPages: null,
     processedPages: null,
+    reservedPages: 3,
     error: null,
     leaseExpiresAt: new Date(Date.now() + 60_000),
     attempts: 1,
@@ -41,7 +42,7 @@ function setup(settingsOverride: Record<string, unknown> = {}, document: RagDocu
   const settings: Record<string, unknown> = {
     RAG_ENABLED: true,
     RAG_MAX_UPLOAD_BYTES: 5 * 1024 * 1024,
-    RAG_MAX_PAGES: 10,
+    RAG_MAX_PAGES: 50,
     RAG_INDEX_TIMEOUT_MS: 240_000,
     ...settingsOverride,
   };
@@ -106,7 +107,7 @@ describe('RagIndexingService', () => {
     expect(documents.claimNextIndexing).toHaveBeenCalledWith(leaseToken, expect.any(Date));
     expect(rag.indexPrivateDocument).toHaveBeenNthCalledWith(
       1,
-      { ownerId, documentId: digest, pdf, strategy: 'kg', maxPages: 10 },
+      { ownerId, documentId: digest, pdf, strategy: 'kg', maxPages: 50 },
       expect.any(AbortSignal),
     );
     expect(rag.indexPrivateDocument).toHaveBeenCalledTimes(1);
@@ -116,7 +117,7 @@ describe('RagIndexingService', () => {
     expect(rag.indexPrivateDocument).toHaveBeenCalledTimes(2);
     expect(rag.indexPrivateDocument).toHaveBeenNthCalledWith(
       2,
-      { ownerId, documentId: digest, pdf, strategy: 'vector', maxPages: 10 },
+      { ownerId, documentId: digest, pdf, strategy: 'vector', maxPages: 50 },
       expect.any(AbortSignal),
     );
     expect(documents.markIndexed).toHaveBeenCalledWith(documentId, leaseToken, 3, ['kg', 'vector']);
@@ -136,7 +137,7 @@ describe('RagIndexingService', () => {
     expect(provider.rag.indexPrivateDocument).toHaveBeenCalledOnce();
 
     const pages = setup();
-    pages.rag.indexPrivateDocument.mockRejectedValueOnce(new RagPageLimitError());
+    pages.rag.indexPrivateDocument.mockRejectedValueOnce(new RagPageLimitError('too_many_pages'));
     await expect(pages.service.processNext()).resolves.toBe(true);
     expect(pages.documents.markIndexFailed).toHaveBeenCalledWith(
       documentId,
@@ -145,7 +146,7 @@ describe('RagIndexingService', () => {
     );
     expect(pages.rag.indexPrivateDocument).toHaveBeenCalledOnce();
 
-    const overCap = setup({ RAG_MAX_PAGES: 2 });
+    const overCap = setup({ RAG_MAX_PAGES: 2 }, claimedRecord({ reservedPages: 2 }));
     overCap.rag.indexPrivateDocument.mockResolvedValueOnce({ pages: 3, cached: false });
     await expect(overCap.service.processNext()).resolves.toBe(true);
     expect(overCap.documents.markIndexFailed).toHaveBeenCalledWith(
@@ -155,6 +156,40 @@ describe('RagIndexingService', () => {
     );
     expect(overCap.documents.markIndexed).not.toHaveBeenCalled();
     expect(overCap.rag.indexPrivateDocument).toHaveBeenCalledOnce();
+  });
+
+  it('fails closed before worker calls for legacy uncharged reservations and accepts the 50-page ceiling', async () => {
+    const legacy = setup({}, claimedRecord({ reservedPages: 0 }));
+    await expect(legacy.service.processNext()).resolves.toBe(true);
+    expect(legacy.rag.indexPrivateDocument).not.toHaveBeenCalled();
+    expect(legacy.documents.markIndexFailed).toHaveBeenCalledWith(
+      documentId,
+      expect.any(String),
+      'quota_exceeded',
+    );
+
+    const over = setup({}, claimedRecord({ reservedPages: 51 }));
+    await expect(over.service.processNext()).resolves.toBe(true);
+    expect(over.rag.indexPrivateDocument).not.toHaveBeenCalled();
+    expect(over.documents.markIndexFailed).toHaveBeenCalledWith(
+      documentId,
+      expect.any(String),
+      'too_many_pages',
+    );
+
+    const fifty = setup({}, claimedRecord({ reservedPages: 50 }));
+    fifty.rag.indexPrivateDocument.mockResolvedValue({ pages: 50, cached: false });
+    await expect(fifty.service.processNext()).resolves.toBe(true);
+    expect(fifty.rag.indexPrivateDocument).toHaveBeenCalledWith(
+      expect.objectContaining({ strategy: 'kg', maxPages: 50 }),
+      expect.any(AbortSignal),
+    );
+    expect(fifty.documents.markIndexed).toHaveBeenCalledWith(
+      documentId,
+      expect.any(String),
+      50,
+      ['kg', 'vector'],
+    );
   });
 
   it('requeues KG worker_busy with bounded backoff instead of failing the document', async () => {

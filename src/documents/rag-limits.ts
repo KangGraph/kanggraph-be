@@ -1,0 +1,5 @@
+export const RAG_MAX_UPLOAD_BYTES_CEILING = 5 * 1024 * 1024;
+export const RAG_MAX_PAGES_CEILING = 50;
+export const RAG_DEFAULT_MAX_PAGES = 50;
+export const RAG_DEFAULT_MAX_PAGES_PER_DAY = 100;
+export const RAG_MAX_PAGES_PER_DAY_CEILING = 5000;

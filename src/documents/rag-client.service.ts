@@ -4,6 +4,10 @@ import { request as httpRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { z } from 'zod';
 import { MAX_RAG_INDEX_BYTES } from '../files/files.service.js';
+import {
+  RAG_MAX_PAGES_CEILING,
+  RAG_MAX_UPLOAD_BYTES_CEILING,
+} from './rag-limits.js';
 import type { RagStrategy } from './rag-documents.repository.js';
 
 export type { RagStrategy };
@@ -25,7 +29,8 @@ const answerSchema = z.strictObject({
   index: z.string().optional(),
 });
 const maximumJsonBytes = MAX_RAG_INDEX_BYTES * 2 + 128 * 1024;
-const maximumPdfBytes = 5 * 1024 * 1024;
+const maximumPdfBytes = RAG_MAX_UPLOAD_BYTES_CEILING;
+const maximumPages = RAG_MAX_PAGES_CEILING;
 const maximumPrivateRequestBytes = maximumPdfBytes * 2 + 64 * 1024;
 const maximumPrivateAnswerBytes = 2 * 1024 * 1024;
 const documentIdSchema = z.string().regex(/^[0-9a-f]{64}$/);
@@ -38,13 +43,16 @@ const privateIndexResponseSchema = z.strictObject({
   strategy: z.enum(['kg', 'vector']),
   owner_id: z.string().uuid(),
   document_id: documentIdSchema,
-  pages: z.number().int().min(1).max(10),
+  pages: z.number().int().min(1).max(maximumPages),
   indexed: z.literal(true),
   cached: z.boolean(),
 });
+const privatePagesResponseSchema = z.strictObject({
+  pages: z.number().int().min(1).max(100_000),
+});
 const privateCitationSchema = z.strictObject({
   document_id: documentIdSchema,
-  page: z.number().int().min(1).max(10),
+  page: z.number().int().min(1).max(maximumPages),
   chunk_id: z.string().regex(/^[0-9a-f]{12}-p[1-9][0-9]*-(0|[1-9][0-9]*)$/),
   asset_id: z.string().min(1).max(128).nullable().optional(),
 });
@@ -84,10 +92,10 @@ const privateErrorSchema = z.strictObject({
 });
 const maximumCropBytes = 4 * 1024 * 1024;
 const chunkIdPattern = /^[0-9a-f]{12}-p([1-9][0-9]*)-(0|[1-9][0-9]*)$/;
-const ragEndpoints = new Set(['v1/config', 'v1/answer', 'v1/index', 'v1/index/progress', 'v1/ask', 'v1/crop']);
+const ragEndpoints = new Set(['v1/config', 'v1/answer', 'v1/index', 'v1/pages', 'v1/index/progress', 'v1/ask', 'v1/crop']);
 const localServiceHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
 
-type RagEndpoint = 'v1/config' | 'v1/answer' | 'v1/index' | 'v1/index/progress' | 'v1/ask' | 'v1/crop';
+type RagEndpoint = 'v1/config' | 'v1/answer' | 'v1/index' | 'v1/pages' | 'v1/index/progress' | 'v1/ask' | 'v1/crop';
 export type RagAnswer = z.infer<typeof answerSchema>;
 export type RagPrivateCitation = {
   documentId: string;
@@ -123,7 +131,12 @@ export type RagInput =
 export class RagUnavailableError extends Error {}
 export class RagBusyError extends Error {}
 export class RagProviderQuotaError extends Error {}
-export class RagPageLimitError extends Error {}
+export class RagPageLimitError extends Error {
+  constructor(readonly code: 'pdf_too_large' | 'too_many_pages' = 'too_many_pages') {
+    super(code);
+  }
+}
+export class RagInvalidPdfError extends Error {}
 export class RagStaleIndexError extends Error {}
 export class RagWorkerDocumentMissingError extends Error {}
 export class RagWorkerDocumentExpiredError extends Error {}
@@ -244,7 +257,7 @@ export class RagClient {
       input.pdf.byteLength > maximumPdfBytes ||
       !input.pdf.subarray(0, 1024).includes(Buffer.from('%PDF-')) ||
       (input.maxPages !== undefined &&
-        (!Number.isInteger(input.maxPages) || input.maxPages < 1 || input.maxPages > 10))
+        (!Number.isInteger(input.maxPages) || input.maxPages < 1 || input.maxPages > maximumPages))
     ) {
       throw new RagUnavailableError();
     }
@@ -283,6 +296,60 @@ export class RagClient {
       throw new RagUnavailableError();
     }
     return { pages: parsed.data.pages, cached: parsed.data.cached };
+  }
+
+  async countPrivatePdfPages(
+    input: {
+      ownerId: string;
+      documentId: string;
+      pdf: Buffer;
+      maxPages?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<number> {
+    if (
+      !z.string().uuid().safeParse(input.ownerId).success ||
+      !documentIdSchema.safeParse(input.documentId).success ||
+      !Buffer.isBuffer(input.pdf) ||
+      input.pdf.byteLength === 0 ||
+      input.pdf.byteLength > maximumPdfBytes ||
+      !input.pdf.subarray(0, 1024).includes(Buffer.from('%PDF-')) ||
+      (input.maxPages !== undefined &&
+        (!Number.isInteger(input.maxPages) || input.maxPages < 1 || input.maxPages > maximumPages))
+    ) {
+      throw new RagUnavailableError();
+    }
+    const body = JSON.stringify({
+      owner_id: input.ownerId,
+      document_id: input.documentId,
+      strategy: 'kg',
+      ...(input.maxPages === undefined ? {} : { max_pages: input.maxPages }),
+      pdf_base64: input.pdf.toString('base64'),
+    });
+    if (Buffer.byteLength(body, 'utf8') > maximumPrivateRequestBytes) {
+      throw new RagUnavailableError();
+    }
+    const response = await this.request(
+      'v1/pages',
+      'POST',
+      this.headers(true),
+      body,
+      this.signal(signal, Math.min(this.answerTimeoutMs, 30_000)),
+    ).catch(() => {
+      throw new RagUnavailableError();
+    });
+    if (response.statusCode !== 200) {
+      await this.readPrivateError(response);
+      throw new RagUnavailableError();
+    }
+    const parsed = privatePagesResponseSchema.safeParse(
+      await this.readJson(response, 64 * 1024),
+    );
+    if (!parsed.success) throw new RagUnavailableError();
+    if (parsed.data.pages > (input.maxPages ?? maximumPages)) {
+      throw new RagPageLimitError('too_many_pages');
+    }
+    return parsed.data.pages;
   }
 
   async indexProgress(
@@ -558,7 +625,7 @@ export class RagClient {
       !documentIdSchema.safeParse(input.documentId).success ||
       !Number.isInteger(input.page) ||
       input.page < 1 ||
-      input.page > 10 ||
+      input.page > maximumPages ||
       typeof input.chunkId !== 'string' ||
       input.chunkId.length > 128 ||
       !chunkIdPattern.test(input.chunkId)
@@ -614,11 +681,17 @@ export class RagClient {
     if (response.statusCode === 429 && code === 'provider_quota_exceeded') {
       throw new RagProviderQuotaError();
     }
+    if (response.statusCode === 413 && code === 'pdf_too_large') {
+      throw new RagPageLimitError('pdf_too_large');
+    }
+    if (response.statusCode === 413 && code === 'too_many_pages') {
+      throw new RagPageLimitError('too_many_pages');
+    }
     if (
-      response.statusCode === 413 &&
-      (code === 'pdf_too_large' || code === 'too_many_pages')
+      response.statusCode === 422 &&
+      (code === 'invalid_pdf' || code === 'invalid_pdf_base64')
     ) {
-      throw new RagPageLimitError();
+      throw new RagInvalidPdfError();
     }
     if (response.statusCode === 404 && code === 'document_not_found') {
       throw new RagWorkerDocumentMissingError();
