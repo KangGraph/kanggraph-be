@@ -24,6 +24,20 @@ describe('RagDocumentsRepository deletion and lease races', () => {
     expect(db.query).toHaveBeenCalledWith(sql, [documentId, ownerId, 'private_worker']);
   });
 
+  it('reports owner-scoped UTC-day upload and reserved-page usage as numbers', async () => {
+    const db = {
+      query: vi.fn().mockResolvedValue({ rows: [{ uploads: 4, pages: 75 }], rowCount: 1 }),
+    };
+    const repository = new RagDocumentsRepository(db as never);
+
+    await expect(repository.dailyUsageOwned(ownerId)).resolves.toEqual({ uploads: 4, pages: 75 });
+    const sql = String(db.query.mock.calls[0]![0]);
+    expect(sql).toContain("date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'");
+    expect(sql).toContain('COALESCE(sum(reserved_pages), 0)::int');
+    expect(sql).not.toContain("status IN ('queued'");
+    expect(db.query).toHaveBeenCalledWith(sql, ['private_worker', ownerId]);
+  });
+
   it('keeps deleting leases live for cleanup and excludes them until their lease expires', async () => {
     const { db, repository } = setup([{ present: true }]);
 

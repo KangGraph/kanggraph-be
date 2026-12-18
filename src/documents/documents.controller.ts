@@ -1,16 +1,21 @@
 import {
+  ArgumentsHost,
   BadRequestException,
   Body,
+  Catch,
   Controller,
   Delete,
+  ExceptionFilter,
   Get,
   HttpCode,
   Param,
+  PayloadTooLargeException,
   Post,
   Query,
   Req,
   Res,
   UploadedFile as UploadedFileParam,
+  UseFilters,
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
@@ -18,8 +23,26 @@ import type { Request, Response } from 'express';
 import { AuthService } from '../auth/auth.service.js';
 import { type UploadedFile } from '../files/files.service.js';
 import { DocumentsService } from './documents.service.js';
+import { RAG_MAX_UPLOAD_BYTES_CEILING } from './rag-limits.js';
 
-const maximumMultipartBytes = 5 * 1024 * 1024;
+const maximumMultipartBytes = RAG_MAX_UPLOAD_BYTES_CEILING;
+
+@Catch(PayloadTooLargeException)
+export class DocumentUploadPayloadTooLargeFilter implements ExceptionFilter {
+  catch(exception: PayloadTooLargeException, host: ArgumentsHost) {
+    const response = host.switchToHttp().getResponse<Response>();
+    const original = exception.getResponse();
+    const existing =
+      typeof original === 'object' && original !== null && 'code' in original
+        ? (original as { code: unknown; message?: unknown })
+        : undefined;
+    const body =
+      existing?.code === 'too_many_pages' || existing?.code === 'pdf_too_large'
+        ? { code: existing.code, message: String(existing.message) }
+        : { code: 'pdf_too_large', message: 'PDF exceeds the configured size limit' };
+    response.status(413).json(body);
+  }
+}
 
 @Controller('documents')
 export class DocumentsController {
@@ -41,12 +64,13 @@ export class DocumentsController {
 
   @Get('config')
   async config(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
-    await this.auth.user(this.token(req));
+    const user = await this.auth.user(this.token(req));
     res.setHeader('Cache-Control', 'private, no-store');
-    return this.documents.publicConfig();
+    return this.documents.publicConfig(user.id);
   }
 
   @Post()
+  @UseFilters(DocumentUploadPayloadTooLargeFilter)
   @UseInterceptors(
     FileInterceptor('file', { limits: { fileSize: maximumMultipartBytes } }),
   )

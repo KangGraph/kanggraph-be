@@ -22,7 +22,8 @@ describe('validateEnvironment', () => {
       RAG_ENABLED: false,
       RAG_PROVIDER_CAPS_ACKNOWLEDGED: false,
       RAG_MAX_UPLOAD_BYTES: 5 * 1024 * 1024,
-      RAG_MAX_PAGES: 10,
+      RAG_MAX_PAGES: 50,
+      RAG_MAX_PAGES_PER_DAY: 100,
       RAG_MAX_ACTIVE_DOCUMENTS: 5,
       RAG_MAX_UPLOADS_PER_DAY: 10,
       RAG_RETENTION_HOURS: 24,
@@ -48,11 +49,13 @@ describe('validateEnvironment', () => {
         ...required,
         RAG_MAX_ACTIVE_DOCUMENTS: '2',
         RAG_MAX_UPLOADS_PER_DAY: '3',
+        RAG_MAX_PAGES_PER_DAY: '250',
         RAG_RETENTION_HOURS: '12',
       }),
     ).toMatchObject({
       RAG_MAX_ACTIVE_DOCUMENTS: 2,
       RAG_MAX_UPLOADS_PER_DAY: 3,
+      RAG_MAX_PAGES_PER_DAY: 250,
       RAG_RETENTION_HOURS: 12,
     });
     expect(() =>
@@ -60,6 +63,12 @@ describe('validateEnvironment', () => {
     ).toThrow();
     expect(() =>
       validateEnvironment({ ...required, RAG_MAX_UPLOADS_PER_DAY: '101' }),
+    ).toThrow();
+    expect(() =>
+      validateEnvironment({ ...required, RAG_MAX_PAGES_PER_DAY: '0' }),
+    ).toThrow();
+    expect(() =>
+      validateEnvironment({ ...required, RAG_MAX_PAGES_PER_DAY: '5001' }),
     ).toThrow();
     expect(() =>
       validateEnvironment({ ...required, RAG_RETENTION_HOURS: '169' }),
@@ -73,14 +82,21 @@ describe('validateEnvironment', () => {
         RAG_ENABLED: 'true',
         RAG_API_URL: 'http://rag.internal',
         RAG_SERVICE_TOKEN: 'local-test-token',
-        RAG_MAX_PAGES: '10',
+        RAG_MAX_PAGES: '50',
       }),
     ).toMatchObject({
       RAG_ENABLED: true,
       RAG_API_URL: 'http://rag.internal',
       RAG_SERVICE_TOKEN: 'local-test-token',
-      RAG_MAX_PAGES: 10,
+      RAG_MAX_PAGES: 50,
     });
+    expect(
+      validateEnvironment({
+        ...required,
+        RAG_MAX_PAGES: '10',
+        RAG_MAX_PAGES_PER_DAY: '100',
+      }),
+    ).toMatchObject({ RAG_MAX_PAGES: 10, RAG_MAX_PAGES_PER_DAY: 100 });
   });
 
   it('accepts bounded configurable chat rate limits and rejects invalid values', () => {
@@ -173,7 +189,7 @@ describe('validateEnvironment', () => {
       }),
     ).toThrow();
     expect(() =>
-      validateEnvironment({ ...required, RAG_MAX_PAGES: 11 }),
+      validateEnvironment({ ...required, RAG_MAX_PAGES: 51 }),
     ).toThrow();
     expect(() =>
       validateEnvironment({ ...required, RAG_ENABLED: 'yes' }),

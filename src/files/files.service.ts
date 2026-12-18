@@ -13,6 +13,10 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import { RagUploadQuotaError } from '../documents/rag-documents.repository.js';
+import {
+  RAG_MAX_PAGES_CEILING,
+  RAG_MAX_PAGES_PER_DAY_CEILING,
+} from '../documents/rag-limits.js';
 
 export const FILES_BUCKET = 'kanggraph-files';
 const bucket = FILES_BUCKET;
@@ -20,6 +24,15 @@ const uuidPattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ragFingerprintPattern = /^[A-Za-z0-9_-]{1,128}$/;
 export const MAX_RAG_INDEX_BYTES = 8 * 1024 * 1024;
+
+type RagUploadMetadata = {
+  contentSha256: string;
+  expiresAt: Date;
+  pages: number;
+  maxActiveDocuments?: number;
+  maxUploadsPerDay?: number;
+  maxPagesPerDay?: number;
+};
 
 export function ragIndexObjectKey(owner: string, id: string, fingerprint: string) {
   if (
@@ -61,12 +74,7 @@ export class FilesService {
   uploadRagDocument(
     owner: string,
     file: UploadedFile,
-    metadata: {
-      contentSha256: string;
-      expiresAt: Date;
-      maxActiveDocuments?: number;
-      maxUploadsPerDay?: number;
-    },
+    metadata: RagUploadMetadata,
   ) {
     return this.persistUpload(owner, file, metadata);
   }
@@ -74,12 +82,7 @@ export class FilesService {
   private async persistUpload(
     owner: string,
     file: UploadedFile,
-    metadata?: {
-      contentSha256: string;
-      expiresAt: Date;
-      maxActiveDocuments?: number;
-      maxUploadsPerDay?: number;
-    },
+    metadata?: RagUploadMetadata,
   ) {
     if (
       !file ||
@@ -96,10 +99,17 @@ export class FilesService {
         createHash('sha256').update(file.buffer).digest('hex') !== metadata.contentSha256 ||
         !Number.isFinite(metadata.expiresAt.getTime()) ||
         metadata.expiresAt <= new Date() ||
+        !Number.isInteger(metadata.pages) ||
+        metadata.pages < 1 ||
+        metadata.pages > RAG_MAX_PAGES_CEILING ||
         (metadata.maxActiveDocuments !== undefined &&
           (!Number.isInteger(metadata.maxActiveDocuments) || metadata.maxActiveDocuments < 1)) ||
         (metadata.maxUploadsPerDay !== undefined &&
-          (!Number.isInteger(metadata.maxUploadsPerDay) || metadata.maxUploadsPerDay < 1)))
+          (!Number.isInteger(metadata.maxUploadsPerDay) || metadata.maxUploadsPerDay < 1)) ||
+        (metadata.maxPagesPerDay !== undefined &&
+          (!Number.isInteger(metadata.maxPagesPerDay) ||
+            metadata.maxPagesPerDay < 1 ||
+            metadata.maxPagesPerDay > RAG_MAX_PAGES_PER_DAY_CEILING)))
     ) {
       throw new BadRequestException('Document registration is invalid');
     }
@@ -173,6 +183,19 @@ export class FilesService {
                 throw new RagUploadQuotaError('daily');
               }
             }
+            if (metadata.maxPagesPerDay !== undefined) {
+              const dailyPages = await client.query(
+                `SELECT COALESCE(sum(reserved_pages), 0)::int AS pages
+                 FROM rag_documents
+                 WHERE managed_by = 'private_worker' AND user_id = $1
+                   AND created_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'`,
+                [owner],
+              );
+              const usedPages = Number(dailyPages.rows?.[0]?.pages ?? 0);
+              if (usedPages + metadata.pages > metadata.maxPagesPerDay) {
+                throw new RagUploadQuotaError('pages');
+              }
+            }
             await client.query(
               'INSERT INTO files(id,user_id,filename,mime_type,size,path) VALUES($1,$2,$3,$4,$5,$6)',
               [id, owner, file.originalname, file.mimetype, file.size, id],
@@ -180,9 +203,17 @@ export class FilesService {
             await client.query(
               `INSERT INTO rag_documents(
                  id, user_id, name, content_sha256, fingerprint, object_prefix,
-                 status, stage, expires_at, managed_by
-               ) VALUES($1,$2,$3,$4,'private-worker-kg-v1',$5,'queued','queued',$6,'private_worker')`,
-              [id, owner, file.originalname, metadata.contentSha256, prefix, metadata.expiresAt],
+                 status, stage, expires_at, managed_by, reserved_pages
+               ) VALUES($1,$2,$3,$4,'private-worker-kg-v1',$5,'queued','queued',$6,'private_worker',$7)`,
+              [
+                id,
+                owner,
+                file.originalname,
+                metadata.contentSha256,
+                prefix,
+                metadata.expiresAt,
+                metadata.pages,
+              ],
             );
             await client.query('COMMIT');
           }

@@ -11,6 +11,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FilesService } from '../files/files.service.js';
 import {
   RagBusyError,
+  RagInvalidPdfError,
   RagPageLimitError,
   RagProviderQuotaError,
   RagUnavailableError,
@@ -77,7 +78,8 @@ function setup(initialRecords: RagDocument[] = [record(firstId, firstPdf)]) {
   const settings: Record<string, unknown> = {
     RAG_ENABLED: true,
     RAG_MAX_UPLOAD_BYTES: 5 * 1024 * 1024,
-    RAG_MAX_PAGES: 10,
+    RAG_MAX_PAGES: 50,
+    RAG_MAX_PAGES_PER_DAY: 100,
     RAG_MAX_ACTIVE_DOCUMENTS: 5,
     RAG_MAX_UPLOADS_PER_DAY: 10,
     RAG_RETENTION_HOURS: 24,
@@ -102,6 +104,7 @@ function setup(initialRecords: RagDocument[] = [record(firstId, firstPdf)]) {
   };
   const rag = {
     isConfigured: vi.fn().mockReturnValue(true),
+    countPrivatePdfPages: vi.fn().mockResolvedValue(1),
     indexPrivateDocument: vi.fn(),
     askPrivateDocuments: vi.fn(async ({ documentIds }: { documentIds: string[] }) => groundedAnswer(documentIds)),
     openPrivateAsk: vi.fn(),
@@ -110,6 +113,7 @@ function setup(initialRecords: RagDocument[] = [record(firstId, firstPdf)]) {
   };
   const lockReleases: Array<ReturnType<typeof vi.fn>> = [];
   const repository = {
+    dailyUsageOwned: vi.fn().mockResolvedValue({ uploads: 0, pages: 0 }),
     findOwned: vi.fn(async (owner: string, id: string) =>
       records.find((item) => item.id === id && item.userId === owner),
     ),
@@ -173,7 +177,7 @@ function setup(initialRecords: RagDocument[] = [record(firstId, firstPdf)]) {
 beforeEach(() => vi.clearAllMocks());
 
 describe('DocumentsService', () => {
-  it('preserves the public config contract and registers consented uploads as queued documents with configurable retention', async () => {
+  it('preserves the public config contract and registers consented uploads as queued documents with configurable retention and actual pages', async () => {
     const queued = record(firstId, firstPdf, {
       status: 'queued',
       stage: 'queued',
@@ -181,18 +185,23 @@ describe('DocumentsService', () => {
       processedPages: null,
       expiresAt: new Date('2025-01-02T00:00:00.000Z'),
     });
-    const { config, files, indexer, service } = setup([queued]);
+    const { config, files, indexer, rag, repository, service } = setup([queued]);
+    repository.dailyUsageOwned.mockResolvedValueOnce({ uploads: 2, pages: 40 });
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2025-01-01T00:00:00.000Z'));
     try {
-      expect(service.publicConfig()).toEqual({
+      await expect(service.publicConfig(ownerId)).resolves.toEqual({
         enabled: true,
         maxUploadBytes: 5 * 1024 * 1024,
-        maxPages: 10,
+        maxPages: 50,
+        maxPagesPerDay: 100,
         maxActiveDocuments: 5,
         maxUploadsPerDay: 10,
+        remainingPagesToday: 60,
+        remainingUploadsToday: 8,
         retentionHours: 24,
       });
+      expect(repository.dailyUsageOwned).toHaveBeenCalledWith(ownerId);
       await expect(service.upload(ownerId, uploadedPdf, 'true')).resolves.toEqual({
         id: firstId,
         name: 'report.pdf',
@@ -204,11 +213,19 @@ describe('DocumentsService', () => {
         totalPages: null,
         errorCode: null,
       });
+      expect(rag.countPrivatePdfPages).toHaveBeenCalledWith({
+        ownerId,
+        documentId: sha(firstPdf),
+        pdf: firstPdf,
+        maxPages: 50,
+      });
       expect(files.uploadRagDocument).toHaveBeenCalledWith(ownerId, uploadedPdf, {
         contentSha256: sha(firstPdf),
         expiresAt: new Date('2025-01-02T00:00:00.000Z'),
+        pages: 1,
         maxActiveDocuments: 5,
         maxUploadsPerDay: 10,
+        maxPagesPerDay: 100,
       });
       expect(config.get).toHaveBeenCalledWith('RAG_ENABLED');
       expect(indexer.wake).toHaveBeenCalledOnce();
@@ -217,34 +234,167 @@ describe('DocumentsService', () => {
     }
   });
 
-  it('requires consent and validates source bytes before registering an upload', async () => {
-    const { files, service } = setup();
+  it('clamps exhausted daily quotas to zero in config and fails closed if usage cannot be read', async () => {
+    const { repository, service } = setup();
+    repository.dailyUsageOwned.mockResolvedValueOnce({ uploads: 12, pages: 150 });
+    await expect(service.publicConfig(ownerId)).resolves.toMatchObject({
+      remainingPagesToday: 0,
+      remainingUploadsToday: 0,
+    });
+    repository.dailyUsageOwned.mockRejectedValueOnce(new Error('database detail'));
+    await expect(service.publicConfig(ownerId)).rejects.toBeInstanceOf(ServiceUnavailableException);
+  });
+
+  it('requires consent and validates source bytes before registering an upload with invalid_pdf contract errors', async () => {
+    const { files, rag, service } = setup();
     await expect(service.upload(ownerId, uploadedPdf)).rejects.toBeInstanceOf(BadRequestException);
     await expect(service.upload(ownerId, uploadedPdf, 'false')).rejects.toBeInstanceOf(BadRequestException);
-    await expect(service.upload(ownerId, { ...uploadedPdf, size: 1 }, 'true')).rejects.toBeInstanceOf(BadRequestException);
-    await expect(service.upload(ownerId, { ...uploadedPdf, buffer: Buffer.from('not pdf') }, 'true')).rejects.toBeInstanceOf(BadRequestException);
+    const sizeMismatch = await service.upload(ownerId, { ...uploadedPdf, size: 1 }, 'true').catch((error) => error);
+    expect(sizeMismatch).toBeInstanceOf(BadRequestException);
+    expect((sizeMismatch as HttpException).getResponse()).toEqual({
+      code: 'invalid_pdf',
+      message: expect.any(String),
+    });
+    const invalid = await service.upload(ownerId, { ...uploadedPdf, buffer: Buffer.from('not pdf') }, 'true').catch((error) => error);
+    expect(invalid).toBeInstanceOf(BadRequestException);
+    expect((invalid as HttpException).getResponse()).toEqual({
+      code: 'invalid_pdf',
+      message: expect.any(String),
+    });
+    await expect(service.upload(ownerId, { ...uploadedPdf, mimetype: 'text/plain' }, 'true')).rejects.toBeInstanceOf(BadRequestException);
+    expect(rag.countPrivatePdfPages).not.toHaveBeenCalled();
     expect(files.uploadRagDocument).not.toHaveBeenCalled();
   });
 
-  it('does not register uploads while the private worker is disabled', async () => {
-    const { settings, files, service } = setup();
-    settings.RAG_ENABLED = false;
+  it('accepts exactly 5 MiB and rejects one byte over with pdf_too_large before worker or storage calls', async () => {
+    const { files, rag, service } = setup();
+    const maxBytes = 5 * 1024 * 1024;
+    const exact = Buffer.alloc(maxBytes, 0);
+    Buffer.from('%PDF-1.4\n').copy(exact, 0);
+    Buffer.from('\n%%EOF').copy(exact, maxBytes - 6);
+    await expect(service.upload(ownerId, {
+      mimetype: 'application/pdf',
+      size: maxBytes,
+      buffer: exact,
+      originalname: 'exact.pdf',
+    }, 'true')).resolves.toMatchObject({ id: firstId });
+    expect(rag.countPrivatePdfPages).toHaveBeenCalledOnce();
+    expect(files.uploadRagDocument).toHaveBeenCalledOnce();
+
+    rag.countPrivatePdfPages.mockClear();
+    files.uploadRagDocument.mockClear();
+    const over = Buffer.alloc(maxBytes + 1, 0);
+    Buffer.from('%PDF-1.4\n').copy(over, 0);
+    Buffer.from('\n%%EOF').copy(over, maxBytes - 5);
+    const error = await service.upload(ownerId, {
+      mimetype: 'application/pdf',
+      size: maxBytes + 1,
+      buffer: over,
+      originalname: 'over.pdf',
+    }, 'true').catch((failure) => failure);
+    expect(error).toBeInstanceOf(PayloadTooLargeException);
+    expect((error as HttpException).getStatus()).toBe(413);
+    expect((error as HttpException).getResponse()).toEqual({
+      code: 'pdf_too_large',
+      message: expect.any(String),
+    });
+    expect(rag.countPrivatePdfPages).not.toHaveBeenCalled();
+    expect(files.uploadRagDocument).not.toHaveBeenCalled();
+  });
+
+  it('counts pages before upload and maps 10/11/50/51 boundaries, worker errors, and fail-closed failures', async () => {
+    const { files, rag, service } = setup();
+    for (const pages of [10, 11, 50]) {
+      rag.countPrivatePdfPages.mockResolvedValueOnce(pages);
+      await expect(service.upload(ownerId, uploadedPdf, 'true')).resolves.toMatchObject({ id: firstId });
+      expect(files.uploadRagDocument).toHaveBeenLastCalledWith(
+        ownerId,
+        uploadedPdf,
+        expect.objectContaining({ pages }),
+      );
+    }
+
+    rag.countPrivatePdfPages.mockResolvedValueOnce(51);
+    const tooMany = await service.upload(ownerId, uploadedPdf, 'true').catch((error) => error);
+    expect(tooMany).toBeInstanceOf(PayloadTooLargeException);
+    expect((tooMany as HttpException).getStatus()).toBe(413);
+    expect((tooMany as HttpException).getResponse()).toEqual({
+      code: 'too_many_pages',
+      message: expect.any(String),
+    });
+
+    rag.countPrivatePdfPages.mockRejectedValueOnce(new RagPageLimitError('too_many_pages'));
+    const workerPages = await service.upload(ownerId, uploadedPdf, 'true').catch((error) => error);
+    expect((workerPages as HttpException).getResponse()).toEqual({
+      code: 'too_many_pages',
+      message: expect.any(String),
+    });
+
+    rag.countPrivatePdfPages.mockRejectedValueOnce(new RagPageLimitError('pdf_too_large'));
+    const workerSize = await service.upload(ownerId, uploadedPdf, 'true').catch((error) => error);
+    expect((workerSize as HttpException).getStatus()).toBe(413);
+    expect((workerSize as HttpException).getResponse()).toEqual({
+      code: 'pdf_too_large',
+      message: expect.any(String),
+    });
+
+    rag.countPrivatePdfPages.mockRejectedValueOnce(new RagInvalidPdfError());
+    const workerInvalid = await service.upload(ownerId, uploadedPdf, 'true').catch((error) => error);
+    expect(workerInvalid).toBeInstanceOf(BadRequestException);
+    expect((workerInvalid as HttpException).getResponse()).toEqual({
+      code: 'invalid_pdf',
+      message: expect.any(String),
+    });
+
+    files.uploadRagDocument.mockClear();
+    rag.countPrivatePdfPages.mockRejectedValueOnce(new RagUnavailableError());
+    await expect(service.upload(ownerId, uploadedPdf, 'true')).rejects.toBeInstanceOf(ServiceUnavailableException);
+    expect(files.uploadRagDocument).not.toHaveBeenCalled();
+
+    rag.countPrivatePdfPages.mockResolvedValueOnce(0);
     await expect(service.upload(ownerId, uploadedPdf, 'true')).rejects.toBeInstanceOf(ServiceUnavailableException);
     expect(files.uploadRagDocument).not.toHaveBeenCalled();
   });
 
-  it('maps active and daily quota failures to safe 429 responses and storage failures to 503', async () => {
-    const { files, indexer, service } = setup();
-    files.uploadRagDocument.mockRejectedValueOnce(new RagUploadQuotaError('active'));
-    const active = await service.upload(ownerId, uploadedPdf, 'true').catch((error) => error);
-    expect(active).toBeInstanceOf(HttpException);
-    expect((active as HttpException).getStatus()).toBe(429);
-    expect((active as Error).message).toBe('Document upload quota exceeded');
+  it('honors a lowered RAG_MAX_PAGES ceiling during upload', async () => {
+    const { files, rag, settings, service } = setup();
+    settings.RAG_MAX_PAGES = 10;
+    rag.countPrivatePdfPages.mockRejectedValueOnce(new RagPageLimitError('too_many_pages'));
+    const limited = await service.upload(ownerId, uploadedPdf, 'true').catch((error) => error);
+    expect((limited as HttpException).getStatus()).toBe(413);
+    expect((limited as HttpException).getResponse()).toEqual({
+      code: 'too_many_pages',
+      message: expect.any(String),
+    });
+    expect(rag.countPrivatePdfPages).toHaveBeenCalledWith(expect.objectContaining({ maxPages: 10 }));
+    expect(files.uploadRagDocument).not.toHaveBeenCalled();
+  });
 
-    files.uploadRagDocument.mockRejectedValueOnce(new RagUploadQuotaError('daily'));
-    const daily = await service.upload(ownerId, uploadedPdf, 'true').catch((error) => error);
-    expect(daily).toBeInstanceOf(HttpException);
-    expect((daily as HttpException).getStatus()).toBe(429);
+  it('does not register uploads while the private worker is disabled', async () => {
+    const { settings, files, rag, service } = setup();
+    settings.RAG_ENABLED = false;
+    await expect(service.upload(ownerId, uploadedPdf, 'true')).rejects.toBeInstanceOf(ServiceUnavailableException);
+    expect(rag.countPrivatePdfPages).not.toHaveBeenCalled();
+    expect(files.uploadRagDocument).not.toHaveBeenCalled();
+  });
+
+  it('maps active, daily upload and daily page quota failures to safe contract 429 responses and storage failures to 503', async () => {
+    const { files, indexer, service } = setup();
+    const cases = [
+      ['active', 'active_document_limit'],
+      ['daily', 'daily_upload_limit'],
+      ['pages', 'daily_page_limit'],
+    ] as const;
+    for (const [reason, code] of cases) {
+      files.uploadRagDocument.mockRejectedValueOnce(new RagUploadQuotaError(reason));
+      const failure = await service.upload(ownerId, uploadedPdf, 'true').catch((error) => error);
+      expect(failure).toBeInstanceOf(HttpException);
+      expect((failure as HttpException).getStatus()).toBe(429);
+      expect((failure as HttpException).getResponse()).toEqual({
+        code,
+        message: expect.any(String),
+      });
+    }
 
     files.uploadRagDocument.mockRejectedValueOnce(new Error('secret storage detail'));
     const unavailable = await service.upload(ownerId, uploadedPdf, 'true').catch((error) => error);

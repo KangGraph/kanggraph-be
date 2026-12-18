@@ -7,6 +7,7 @@ import {
   isAllowedRagServiceUrl,
   RagBusyError,
   RagClient,
+  RagInvalidPdfError,
   RagPageLimitError,
   RagProviderQuotaError,
   RagStaleIndexError,
@@ -285,6 +286,30 @@ describe('RagClient', () => {
   });
 
   it('rejects invalid max_pages before making an index request', async () => {
+    let ceilingRequests = 0;
+    const ceilingOwner = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const ceilingPdf = Buffer.from('%PDF-');
+    const ceilingDigest = createHash('sha256').update(ceilingPdf).digest('hex');
+    const ceilingServer = await startServer(async (_request, response) => {
+      ceilingRequests += 1;
+      response.setHeader('Content-Type', 'application/json');
+      response.end(JSON.stringify({
+        strategy: 'kg',
+        owner_id: ceilingOwner,
+        document_id: ceilingDigest,
+        pages: 50,
+        indexed: true,
+        cached: false,
+      }));
+    });
+    try {
+      await expect(
+        ceilingServer.client.indexPrivateDocument({ ownerId: ceilingOwner, documentId: ceilingDigest, pdf: ceilingPdf, maxPages: 50 }),
+      ).resolves.toEqual({ pages: 50, cached: false });
+      expect(ceilingRequests).toBe(1);
+    } finally {
+      await stopServer(ceilingServer.server);
+    }
     let requests = 0;
     const { client, server } = await startServer(async (_request, response) => {
       requests += 1;
@@ -294,12 +319,141 @@ describe('RagClient', () => {
     const pdf = Buffer.from('%PDF-1.4\\n%%EOF');
     const documentId = createHash('sha256').update(pdf).digest('hex');
     try {
-      for (const maxPages of [0, 11, 1.5]) {
+      for (const maxPages of [0, 51, 1.5]) {
         await expect(
           client.indexPrivateDocument({ ownerId, documentId, pdf, maxPages }),
         ).rejects.toBeInstanceOf(RagUnavailableError);
       }
       expect(requests).toBe(0);
+    } finally {
+      await stopServer(server);
+    }
+  });
+
+  it('counts pages with the authenticated /v1/pages contract and rejects extra fields, oversize counts and mapped errors', async () => {
+    const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const pdf = Buffer.from('%PDF-1.4\nSynthetic marker\n%%EOF');
+    const documentId = createHash('sha256').update(pdf).digest('hex');
+    const calls: Array<{ path: string; body: Record<string, unknown>; authorization?: string }> = [];
+    let mode = '50';
+    const { client, server } = await startServer(async (request, response) => {
+      const body = JSON.parse(await bodyText(request)) as Record<string, unknown>;
+      calls.push({ path: request.url ?? '', body, authorization: request.headers.authorization });
+      response.setHeader('Content-Type', 'application/json');
+      if (mode === '50') {
+        response.end(JSON.stringify({ pages: 50 }));
+      } else if (mode === 'extra') {
+        response.end(JSON.stringify({ pages: 50, indexed: true }));
+      } else if (mode === 'too-many') {
+        response.statusCode = 413;
+        response.end(JSON.stringify({ error: { code: 'too_many_pages', message: 'Too many pages' } }));
+      } else if (mode === 'too-large') {
+        response.statusCode = 413;
+        response.end(JSON.stringify({ error: { code: 'pdf_too_large', message: 'Too large' } }));
+      } else if (mode === 'invalid') {
+        response.statusCode = 422;
+        response.end(JSON.stringify({ error: { code: 'invalid_pdf', message: 'Invalid PDF' } }));
+      } else if (mode === 'busy') {
+        response.statusCode = 429;
+        response.end(JSON.stringify({ error: { code: 'worker_busy', message: 'Worker busy' } }));
+      } else if (mode === 'wrong-shape') {
+        response.end(JSON.stringify({ pages: 51 }));
+      } else {
+        response.end(JSON.stringify({ pages: 1, extra: true }));
+      }
+    });
+
+    try {
+      await expect(
+        client.countPrivatePdfPages({ ownerId, documentId, pdf, maxPages: 50 }),
+      ).resolves.toBe(50);
+      expect(calls[0]).toEqual({
+        path: '/v1/pages',
+        authorization: 'Bearer local-test-token',
+        body: {
+          owner_id: ownerId,
+          document_id: documentId,
+          strategy: 'kg',
+          max_pages: 50,
+          pdf_base64: pdf.toString('base64'),
+        },
+      });
+
+      mode = 'extra';
+      await expect(
+        client.countPrivatePdfPages({ ownerId, documentId, pdf, maxPages: 50 }),
+      ).rejects.toBeInstanceOf(RagUnavailableError);
+      mode = 'wrong-shape';
+      const oversize = await client.countPrivatePdfPages({ ownerId, documentId, pdf, maxPages: 50 }).catch((error) => error);
+      expect(oversize).toBeInstanceOf(RagPageLimitError);
+      expect((oversize as RagPageLimitError).code).toBe('too_many_pages');
+      mode = 'too-many';
+      const tooMany = await client.countPrivatePdfPages({ ownerId, documentId, pdf, maxPages: 50 }).catch((error) => error);
+      expect(tooMany).toBeInstanceOf(RagPageLimitError);
+      expect((tooMany as RagPageLimitError).code).toBe('too_many_pages');
+      mode = 'too-large';
+      const tooLarge = await client.countPrivatePdfPages({ ownerId, documentId, pdf, maxPages: 50 }).catch((error) => error);
+      expect(tooLarge).toBeInstanceOf(RagPageLimitError);
+      expect((tooLarge as RagPageLimitError).code).toBe('pdf_too_large');
+      mode = 'invalid';
+      await expect(
+        client.countPrivatePdfPages({ ownerId, documentId, pdf, maxPages: 50 }),
+      ).rejects.toBeInstanceOf(RagInvalidPdfError);
+      mode = 'busy';
+      await expect(
+        client.countPrivatePdfPages({ ownerId, documentId, pdf, maxPages: 50 }),
+      ).rejects.toBeInstanceOf(RagBusyError);
+
+      const before = calls.length;
+      for (const input of [
+        { ownerId: 'bad', documentId, pdf, maxPages: 50 },
+        { ownerId, documentId: 'bad', pdf, maxPages: 50 },
+        { ownerId, documentId, pdf, maxPages: 0 },
+        { ownerId, documentId, pdf, maxPages: 51 },
+        { ownerId, documentId, pdf: Buffer.alloc(5 * 1024 * 1024 + 1), maxPages: 50 },
+      ]) {
+        await expect(client.countPrivatePdfPages(input)).rejects.toBeInstanceOf(RagUnavailableError);
+      }
+      expect(calls.length).toBe(before);
+    } finally {
+      await stopServer(server);
+    }
+  });
+
+  it('accepts 50-page private citations and crops while rejecting page 51', async () => {
+    const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const documentId = createHash('sha256').update('%PDF-1.4\n50 pages\n%%EOF').digest('hex');
+    const chunkId = `${documentId.slice(0, 12)}-p50-0`;
+    const answer = {
+      strategy: 'kg',
+      document_ids: [documentId],
+      answer: 'Answer.',
+      citations: [{ document_id: documentId, page: 50, chunk_id: chunkId }],
+    };
+    const { client, server } = await startServer(async (request, response) => {
+      if (request.url === '/v1/crop') {
+        response.setHeader('Content-Type', 'image/png');
+        response.end(Buffer.from('png'));
+        return;
+      }
+      response.setHeader('Content-Type', 'application/x-ndjson');
+      response.end(`${JSON.stringify({ type: 'answer', data: answer })}\n`);
+    });
+
+    try {
+      const result = await client.askPrivateDocuments({ ownerId, documentIds: [documentId], question: 'Question' });
+      expect(result.citations[0]).toMatchObject({ page: 50, chunkId });
+      await expect(
+        client.cropPrivateDocument({ ownerId, documentId, page: 50, chunkId }),
+      ).resolves.toEqual(Buffer.from('png'));
+      await expect(
+        client.cropPrivateDocument({
+          ownerId,
+          documentId,
+          page: 51,
+          chunkId: `${documentId.slice(0, 12)}-p51-0`,
+        }),
+      ).rejects.toBeInstanceOf(RagUnavailableError);
     } finally {
       await stopServer(server);
     }
@@ -572,7 +726,7 @@ describe('RagClient', () => {
         { ownerId: 'bad', documentId, page: 2, chunkId },
         { ownerId, documentId, page: 0, chunkId },
         { ownerId, documentId, page: 1, chunkId },
-        { ownerId, documentId, page: 11, chunkId: `${documentId.slice(0, 12)}-p11-0` },
+        { ownerId, documentId, page: 51, chunkId: `${documentId.slice(0, 12)}-p51-0` },
         { ownerId, documentId, page: 2, chunkId: `${documentId.slice(0, 12)}-p2-01` },
         { ownerId, documentId, page: 2, chunkId: `${'b'.repeat(12)}-p2-0` },
       ]) {

@@ -14,7 +14,7 @@ import { ConfigService } from '@nestjs/config';
 import { createHash } from 'node:crypto';
 import type { UploadedFile } from '../files/files.service.js';
 import { FilesService } from '../files/files.service.js';
-import { RagBusyError, RagClient, RagPageLimitError, RagProviderQuotaError, RagUnavailableError, RagWorkerDocumentExpiredError, RagWorkerDocumentMissingError, type RagAskStrategy, type RagPrivateAnswer, type RagPrivateCitation, type RagStrategy } from './rag-client.service.js';
+import { RagBusyError, RagClient, RagInvalidPdfError, RagPageLimitError, RagProviderQuotaError, RagUnavailableError, RagWorkerDocumentExpiredError, RagWorkerDocumentMissingError, type RagAskStrategy, type RagPrivateAnswer, type RagPrivateCitation, type RagStrategy } from './rag-client.service.js';
 import { RagArtifactExpiryService } from './rag-artifact-expiry.service.js';
 import {
   RagDocumentBusyError,
@@ -23,9 +23,15 @@ import {
   type RagDocument,
 } from './rag-documents.repository.js';
 import { RagIndexingService } from './rag-indexing.service.js';
+import {
+  RAG_DEFAULT_MAX_PAGES,
+  RAG_DEFAULT_MAX_PAGES_PER_DAY,
+  RAG_MAX_UPLOAD_BYTES_CEILING,
+} from './rag-limits.js';
 
-const defaultMaximumBytes = 5 * 1024 * 1024;
-const defaultMaximumPages = 10;
+const defaultMaximumBytes = RAG_MAX_UPLOAD_BYTES_CEILING;
+const defaultMaximumPages = RAG_DEFAULT_MAX_PAGES;
+const defaultMaxPagesPerDay = RAG_DEFAULT_MAX_PAGES_PER_DAY;
 const defaultMaxActiveDocuments = 5;
 const defaultMaxUploadsPerDay = 10;
 const defaultRetentionHours = 24;
@@ -73,13 +79,22 @@ export class DocumentsService {
     @Optional() private readonly expiry?: RagArtifactExpiryService,
   ) {}
 
-  publicConfig() {
+  async publicConfig(userId: string) {
+    let usage: { uploads: number; pages: number };
+    try {
+      usage = await this.documents.dailyUsageOwned(userId);
+    } catch {
+      throw new ServiceUnavailableException('Document RAG is unavailable');
+    }
     return {
       enabled: this.isAvailable(),
       maxUploadBytes: this.maxUploadBytes,
       maxPages: this.maxPages,
+      maxPagesPerDay: this.maxPagesPerDay,
       maxActiveDocuments: this.maxActiveDocuments,
       maxUploadsPerDay: this.maxUploadsPerDay,
+      remainingPagesToday: Math.max(0, this.maxPagesPerDay - usage.pages),
+      remainingUploadsToday: Math.max(0, this.maxUploadsPerDay - usage.uploads),
       retentionHours: this.retentionHours,
     };
   }
@@ -103,29 +118,54 @@ export class DocumentsService {
       throw new BadRequestException('Explicit consent is required to process this PDF');
     }
     if (!file || !Buffer.isBuffer(file.buffer) || file.size !== file.buffer.byteLength) {
-      throw new BadRequestException('A PDF file is required');
+      throw uploadHttpError('invalid_pdf', 'File must be a valid PDF');
     }
     if (file.size > this.maxUploadBytes || file.buffer.byteLength > this.maxUploadBytes) {
-      throw new PayloadTooLargeException('PDF exceeds the configured size limit');
+      throw uploadHttpError('pdf_too_large', 'PDF exceeds the configured size limit');
     }
     if (file.mimetype !== 'application/pdf' || !this.isPdf(file.buffer)) {
-      throw new BadRequestException('File must be a valid PDF');
+      throw uploadHttpError('invalid_pdf', 'File must be a valid PDF');
     }
     this.assertAvailable();
 
     const contentSha256 = createHash('sha256').update(file.buffer).digest('hex');
+    let pages: number;
+    try {
+      pages = await this.rag.countPrivatePdfPages({
+        ownerId: userId,
+        documentId: contentSha256,
+        pdf: file.buffer,
+        maxPages: this.maxPages,
+      });
+    } catch (error) {
+      this.mapUploadWorkerError(error);
+    }
+    if (!Number.isInteger(pages) || pages < 1) {
+      throw new ServiceUnavailableException('Document RAG is unavailable');
+    }
+    if (pages > this.maxPages) {
+      throw uploadHttpError('too_many_pages', 'PDF exceeds the configured page limit');
+    }
     const expiresAt = new Date(Date.now() + this.retentionHours * 60 * 60 * 1000);
     let attachment: { id: string; name: string };
     try {
       ({ attachment } = await this.files.uploadRagDocument(userId, file, {
         contentSha256,
         expiresAt,
+        pages,
         maxActiveDocuments: this.maxActiveDocuments,
         maxUploadsPerDay: this.maxUploadsPerDay,
+        maxPagesPerDay: this.maxPagesPerDay,
       }));
     } catch (error) {
       if (error instanceof RagUploadQuotaError) {
-        throw new HttpException('Document upload quota exceeded', HttpStatus.TOO_MANY_REQUESTS);
+        if (error.reason === 'active') {
+          throw uploadHttpError('active_document_limit', 'Active document limit reached');
+        }
+        if (error.reason === 'daily') {
+          throw uploadHttpError('daily_upload_limit', 'Daily upload limit reached. Try again after 00:00 UTC.');
+        }
+        throw uploadHttpError('daily_page_limit', 'Daily page limit reached. Try again after 00:00 UTC.');
       }
       if (error instanceof BadRequestException) throw error;
       throw new ServiceUnavailableException('Document storage is unavailable');
@@ -523,6 +563,19 @@ export class DocumentsService {
     return { contentType: 'image/png', body };
   }
 
+  private mapUploadWorkerError(error: unknown): never {
+    if (error instanceof RagInvalidPdfError) {
+      throw uploadHttpError('invalid_pdf', 'File must be a valid PDF');
+    }
+    if (error instanceof RagPageLimitError) {
+      if (error.code === 'pdf_too_large') {
+        throw uploadHttpError('pdf_too_large', 'PDF exceeds the configured size limit');
+      }
+      throw uploadHttpError('too_many_pages', 'PDF exceeds the configured page limit');
+    }
+    throw new ServiceUnavailableException('Document RAG is unavailable');
+  }
+
   private mapWorkerError(error: unknown): never {
     if (error instanceof HttpException || error instanceof NotFoundException) throw error;
     if (error instanceof RagDocumentBusyError || error instanceof RagBusyError) {
@@ -563,6 +616,10 @@ export class DocumentsService {
     return Number(this.config.get<number>('RAG_MAX_PAGES') ?? defaultMaximumPages);
   }
 
+  private get maxPagesPerDay() {
+    return Number(this.config.get<number>('RAG_MAX_PAGES_PER_DAY') ?? defaultMaxPagesPerDay);
+  }
+
   private get maxActiveDocuments() {
     return Number(
       this.config.get<number>('RAG_MAX_ACTIVE_DOCUMENTS') ?? defaultMaxActiveDocuments,
@@ -578,6 +635,23 @@ export class DocumentsService {
   private get retentionHours() {
     return Number(this.config.get<number>('RAG_RETENTION_HOURS') ?? defaultRetentionHours);
   }
+}
+
+type DocumentUploadErrorCode =
+  | 'daily_page_limit'
+  | 'daily_upload_limit'
+  | 'active_document_limit'
+  | 'too_many_pages'
+  | 'pdf_too_large'
+  | 'invalid_pdf';
+
+function uploadHttpError(code: DocumentUploadErrorCode, message: string): HttpException {
+  const body = { code, message };
+  if (code === 'invalid_pdf') return new BadRequestException(body);
+  if (code === 'too_many_pages' || code === 'pdf_too_large') {
+    return new PayloadTooLargeException(body);
+  }
+  return new HttpException(body, HttpStatus.TOO_MANY_REQUESTS);
 }
 
 function groupDocuments(documents: SelectedDocument[]): DocumentGroup[] {

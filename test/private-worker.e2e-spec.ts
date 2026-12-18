@@ -39,6 +39,11 @@ const localHosts = new Set(['localhost', '127.0.0.1', '[::1]']);
 const syntheticPdf = Buffer.from('%PDF-1.4\nSynthetic evidence says the answer is 42.\n%%EOF');
 const digest = createHash('sha256').update(syntheticPdf).digest('hex');
 
+function pageCount(pdf: Buffer) {
+  const match = /PAGES:(\d+)/.exec(pdf.toString('latin1'));
+  return match ? Number(match[1]) : 1;
+}
+
 async function bodyText(request: IncomingMessage) {
   const chunks: Buffer[] = [];
   for await (const chunk of request) chunks.push(Buffer.from(chunk));
@@ -150,6 +155,9 @@ suite('Private worker backend integration', () => {
       RAG_PROVIDER_CAPS_ACKNOWLEDGED: process.env.RAG_PROVIDER_CAPS_ACKNOWLEDGED,
       RAG_API_URL: process.env.RAG_API_URL,
       RAG_SERVICE_TOKEN: process.env.RAG_SERVICE_TOKEN,
+      RAG_MAX_UPLOAD_BYTES: process.env.RAG_MAX_UPLOAD_BYTES,
+      RAG_MAX_PAGES: process.env.RAG_MAX_PAGES,
+      RAG_MAX_PAGES_PER_DAY: process.env.RAG_MAX_PAGES_PER_DAY,
       RAG_MAX_ACTIVE_DOCUMENTS: process.env.RAG_MAX_ACTIVE_DOCUMENTS,
       RAG_MAX_UPLOADS_PER_DAY: process.env.RAG_MAX_UPLOADS_PER_DAY,
       RAG_RETENTION_HOURS: process.env.RAG_RETENTION_HOURS,
@@ -174,6 +182,30 @@ suite('Private worker backend integration', () => {
         response.end(JSON.stringify({ error: { code: 'unauthorized', message: 'Not authenticated' } }));
         return;
       }
+      if (path === '/v1/pages') {
+        const pdf = Buffer.from(String(requestBody.pdf_base64), 'base64');
+        const documentId = createHash('sha256').update(pdf).digest('hex');
+        if (documentId !== requestBody.document_id) {
+          response.writeHead(422, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({ error: { code: 'document_id_mismatch', message: 'Document ID did not match' } }));
+          return;
+        }
+        if (!pdf.subarray(0, 1024).includes(Buffer.from('%PDF-'))) {
+          response.writeHead(422, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({ error: { code: 'invalid_pdf', message: 'Invalid PDF' } }));
+          return;
+        }
+        const pages = pageCount(pdf);
+        const maxPages = typeof requestBody.max_pages === 'number' ? requestBody.max_pages : 50;
+        if (pages > maxPages) {
+          response.writeHead(413, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({ error: { code: 'too_many_pages', message: 'PDF exceeds the configured page limit' } }));
+          return;
+        }
+        response.writeHead(200, { 'Content-Type': 'application/json' });
+        response.end(JSON.stringify({ pages }));
+        return;
+      }
       if (path === '/v1/index') {
         const pdf = Buffer.from(String(requestBody.pdf_base64), 'base64');
         const documentId = createHash('sha256').update(pdf).digest('hex');
@@ -193,12 +225,19 @@ suite('Private worker backend integration', () => {
           response.end(JSON.stringify({ error: { code: 'strategy_unavailable', message: 'Vector retrieval is unavailable' } }));
           return;
         }
+        const pages = pageCount(pdf);
+        const maxPages = typeof requestBody.max_pages === 'number' ? requestBody.max_pages : 50;
+        if (pages > maxPages) {
+          response.writeHead(413, { 'Content-Type': 'application/json' });
+          response.end(JSON.stringify({ error: { code: 'too_many_pages', message: 'PDF exceeds the configured page limit' } }));
+          return;
+        }
         response.writeHead(200, { 'Content-Type': 'application/json' });
         response.end(JSON.stringify({
           strategy,
           owner_id: requestBody.owner_id,
           document_id: documentId,
-          pages: 1,
+          pages,
           indexed: true,
           cached: false,
         }));
@@ -269,6 +308,9 @@ suite('Private worker backend integration', () => {
     process.env.RAG_PROVIDER_CAPS_ACKNOWLEDGED = 'false';
     process.env.RAG_API_URL = `http://127.0.0.1:${workerAddress.port}`;
     process.env.RAG_SERVICE_TOKEN = 'synthetic-private-worker-token';
+    process.env.RAG_MAX_UPLOAD_BYTES = '5242880';
+    process.env.RAG_MAX_PAGES = '50';
+    process.env.RAG_MAX_PAGES_PER_DAY = '100';
     process.env.RAG_MAX_ACTIVE_DOCUMENTS = '5';
     process.env.RAG_MAX_UPLOADS_PER_DAY = '10';
     process.env.RAG_RETENTION_HOURS = '24';
@@ -386,9 +428,12 @@ suite('Private worker backend integration', () => {
       body: {
         enabled: true,
         maxUploadBytes: 5 * 1024 * 1024,
-        maxPages: 10,
+        maxPages: 50,
+        maxPagesPerDay: 100,
         maxActiveDocuments: 5,
         maxUploadsPerDay: 10,
+        remainingPagesToday: 100,
+        remainingUploadsToday: 10,
         retentionHours: 24,
       },
     });
@@ -431,7 +476,7 @@ suite('Private worker backend integration', () => {
       expect(request.body).toMatchObject({
         owner_id: ownerUserId,
         document_id: digest,
-        max_pages: 10,
+        max_pages: 50,
       });
     }
 
@@ -547,6 +592,9 @@ suite('Private worker backend integration', () => {
     }
 
     await owner.delete(`/api/v1/documents/${uploaded.id}`).expect(204);
+    await expect(owner.get('/api/v1/documents/config').expect(200)).resolves.toMatchObject({
+      body: { remainingPagesToday: 99, remainingUploadsToday: 9 },
+    });
     const afterDelete = await owner.get('/api/v1/documents').expect(200);
     expect(afterDelete.body.some(({ id }: { id: string }) => id === uploaded.id)).toBe(false);
     await owner.get(`/api/v1/files/${uploaded.id}`).expect(404);

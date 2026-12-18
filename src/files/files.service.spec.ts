@@ -22,11 +22,14 @@ const existingId = '22345678-1234-4234-8234-123456789abc';
 
 type QueryResult = { rowCount?: number; rows?: unknown[] };
 
-function setup(options: { existing?: unknown; activeCount?: number; dailyCount?: number } = {}) {
+function setup(options: { existing?: unknown; activeCount?: number; dailyCount?: number; dailyPages?: number } = {}) {
   const client = {
     query: vi.fn(async (query: string, _values?: unknown[]): Promise<QueryResult> => {
       if (query.includes('SELECT d.id')) {
         return { rows: options.existing ? [options.existing] : [] };
+      }
+      if (query.includes('sum(reserved_pages)')) {
+        return { rows: [{ pages: options.dailyPages ?? 0 }] };
       }
       if (query.includes('SELECT count(*)::int AS count') && query.includes('date_trunc')) {
         return { rows: [{ count: options.dailyCount ?? 0 }] };
@@ -64,8 +67,10 @@ describe('FilesService RAG storage', () => {
     }, {
       contentSha256,
       expiresAt,
+      pages: 3,
       maxActiveDocuments: 5,
       maxUploadsPerDay: 10,
+      maxPagesPerDay: 100,
     });
 
     expect(result.attachment.id).toMatch(/^[0-9a-f-]{36}$/);
@@ -78,10 +83,12 @@ describe('FilesService RAG storage', () => {
     expect(calls[3]![0]).toContain('FROM rag_documents d');
     expect(calls[4]![0]).toContain('count(*)');
     expect(calls[5]![0]).toContain('date_trunc');
-    expect(calls[6]![0]).toContain('INSERT INTO files');
-    expect(calls[7]![0]).toContain('INSERT INTO rag_documents');
-    expect(calls[8]![0]).toBe('COMMIT');
-    const ragInsert = calls[7]![1];
+    expect(calls[6]![0]).toContain('sum(reserved_pages)');
+    expect(calls[6]![1]).toEqual([ownerId]);
+    expect(calls[7]![0]).toContain('INSERT INTO files');
+    expect(calls[8]![0]).toContain('INSERT INTO rag_documents');
+    expect(calls[9]![0]).toBe('COMMIT');
+    const ragInsert = calls[8]![1];
     expect(ragInsert).toEqual([
       result.attachment.id,
       ownerId,
@@ -89,9 +96,11 @@ describe('FilesService RAG storage', () => {
       contentSha256,
       `docs/${ownerId}/${contentSha256}/`,
       expiresAt,
+      3,
     ]);
-    expect(calls[7]![0]).toContain("'queued','queued'");
-    expect(calls[7]![0]).toContain("'private_worker'");
+    expect(calls[8]![0]).toContain("'queued','queued'");
+    expect(calls[8]![0]).toContain("'private_worker'");
+    expect(calls[8]![0]).toContain('reserved_pages');
     expect(storage.send).toHaveBeenCalledOnce();
     expect(client.release).toHaveBeenCalledOnce();
   });
@@ -108,7 +117,7 @@ describe('FilesService RAG storage', () => {
       size: body.byteLength,
       buffer: body,
       originalname: 'synthetic.pdf',
-    }, { contentSha256, expiresAt: new Date(Date.now() + 60_000) });
+    }, { contentSha256, expiresAt: new Date(Date.now() + 60_000), pages: 3, maxPagesPerDay: 100 });
 
     expect(result.attachment).toMatchObject({
       id: existingId,
@@ -118,6 +127,7 @@ describe('FilesService RAG storage', () => {
       url: `/api/v1/files/${existingId}`,
     });
     expect(client.query.mock.calls.some(([query]) => String(query).includes('INSERT INTO files'))).toBe(false);
+    expect(client.query.mock.calls.some(([query]) => String(query).includes('sum(reserved_pages)'))).toBe(false);
     expect(client.query.mock.calls.at(-1)?.[0]).toBe('COMMIT');
     expect(storage.send).toHaveBeenCalledTimes(2);
     expect(storage.send.mock.calls[1]![0]).toBeInstanceOf(DeleteObjectCommand);
@@ -134,8 +144,10 @@ describe('FilesService RAG storage', () => {
     }, {
       contentSha256,
       expiresAt: new Date(Date.now() + 60_000),
+      pages: 2,
       maxActiveDocuments: 2,
       maxUploadsPerDay: 10,
+      maxPagesPerDay: 100,
     })).rejects.toBeInstanceOf(RagUploadQuotaError);
     expect(active.client.query).toHaveBeenCalledWith('ROLLBACK');
     expect(active.storage.send).toHaveBeenCalledTimes(2);
@@ -146,11 +158,81 @@ describe('FilesService RAG storage', () => {
     }, {
       contentSha256,
       expiresAt: new Date(Date.now() + 60_000),
+      pages: 2,
       maxActiveDocuments: 5,
       maxUploadsPerDay: 3,
+      maxPagesPerDay: 100,
     })).rejects.toBeInstanceOf(RagUploadQuotaError);
     expect(daily.client.query).toHaveBeenCalledWith('ROLLBACK');
     expect(daily.storage.send).toHaveBeenCalledTimes(2);
+  });
+
+  it('reserves exact pages inside the owner lock for the UTC day, persists across deletion and rejects over-budget uploads', async () => {
+    const body = Buffer.from('%PDF-1.4\nSynthetic\n%%EOF');
+    const contentSha256 = createHash('sha256').update(body).digest('hex');
+    const exact = setup({ dailyPages: 96 });
+    const result = await exact.files.uploadRagDocument(ownerId, {
+      mimetype: 'application/pdf', size: body.byteLength, buffer: body, originalname: 'synthetic.pdf',
+    }, {
+      contentSha256,
+      expiresAt: new Date(Date.now() + 60_000),
+      pages: 4,
+      maxActiveDocuments: 5,
+      maxUploadsPerDay: 10,
+      maxPagesPerDay: 100,
+    });
+    expect(result.attachment.id).toMatch(/^[0-9a-f-]{36}$/);
+    const pageQuery = exact.client.query.mock.calls.find(([query]) => String(query).includes('sum(reserved_pages)'))!;
+    const pageSql = String(pageQuery[0]);
+    expect(pageSql).toContain("date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'");
+    expect(pageSql).toContain("managed_by = 'private_worker' AND user_id = $1");
+    expect(pageSql).not.toContain('status');
+    expect(pageQuery[1]).toEqual([ownerId]);
+    const lockIndex = exact.client.query.mock.calls.findIndex(
+      ([, values]) => Array.isArray(values) && values[0] === `private-worker-quota:${ownerId}`,
+    );
+    expect(exact.client.query.mock.calls.findIndex(([query]) => String(query).includes('sum(reserved_pages)')))
+      .toBeGreaterThan(lockIndex);
+    expect(exact.client.query.mock.calls.find(([query]) => String(query).includes('INSERT INTO rag_documents'))![1]).toContain(4);
+
+    const over = setup({ dailyPages: 97 });
+    const error = await over.files.uploadRagDocument(ownerId, {
+      mimetype: 'application/pdf', size: body.byteLength, buffer: body, originalname: 'synthetic.pdf',
+    }, {
+      contentSha256,
+      expiresAt: new Date(Date.now() + 60_000),
+      pages: 4,
+      maxActiveDocuments: 5,
+      maxUploadsPerDay: 10,
+      maxPagesPerDay: 100,
+    }).catch((failure) => failure);
+    expect(error).toBeInstanceOf(RagUploadQuotaError);
+    expect((error as RagUploadQuotaError).reason).toBe('pages');
+    expect(over.client.query).toHaveBeenCalledWith('ROLLBACK');
+    expect(over.storage.send).toHaveBeenCalledTimes(2);
+    expect(over.client.query.mock.calls.some(([query]) => String(query).includes('INSERT INTO rag_documents'))).toBe(false);
+  });
+
+  it('rejects invalid page reservations before storing anything', async () => {
+    const body = Buffer.from('%PDF-1.4\nSynthetic\n%%EOF');
+    const contentSha256 = createHash('sha256').update(body).digest('hex');
+    for (const metadata of [
+      { pages: 0, maxPagesPerDay: 100 },
+      { pages: 51, maxPagesPerDay: 100 },
+      { pages: 1.5, maxPagesPerDay: 100 },
+      { pages: 1, maxPagesPerDay: 0 },
+      { pages: 1, maxPagesPerDay: 5001 },
+    ]) {
+      const { files, storage } = setup();
+      await expect(files.uploadRagDocument(ownerId, {
+        mimetype: 'application/pdf', size: body.byteLength, buffer: body, originalname: 'synthetic.pdf',
+      }, {
+        contentSha256,
+        expiresAt: new Date(Date.now() + 60_000),
+        ...metadata,
+      })).rejects.toBeInstanceOf(BadRequestException);
+      expect(storage.send).not.toHaveBeenCalled();
+    }
   });
 
   it('removes the uploaded file object and rolls back registration on a database failure', async () => {
@@ -166,7 +248,7 @@ describe('FilesService RAG storage', () => {
 
     await expect(files.uploadRagDocument(ownerId, {
       mimetype: 'application/pdf', size: body.byteLength, buffer: body, originalname: 'synthetic.pdf',
-    }, { contentSha256, expiresAt: new Date(Date.now() + 60_000) })).rejects.toThrow('database failure');
+    }, { contentSha256, expiresAt: new Date(Date.now() + 60_000), pages: 1, maxPagesPerDay: 100 })).rejects.toThrow('database failure');
     expect(client.query).toHaveBeenCalledWith('ROLLBACK');
     expect(storage.send).toHaveBeenCalledTimes(2);
     expect((storage.send.mock.calls[1]![0] as DeleteObjectCommand).input).toMatchObject({ Bucket: 'kanggraph-files' });
