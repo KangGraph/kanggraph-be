@@ -7,6 +7,7 @@ import {
 } from 'ai';
 import {
   BadRequestException,
+  ForbiddenException,
   Logger,
   NotFoundException,
   ServiceUnavailableException,
@@ -53,19 +54,23 @@ function setup(existingMessages: unknown[] = [], events?: DocumentAskEvent[]) {
     setModel: vi.fn(),
     setGeneratedTitle: vi.fn(),
     saveMessage: vi.fn(),
+    markDocumentChat: vi.fn().mockResolvedValue(true),
+    createShare: vi.fn().mockResolvedValue('shared'),
+    findShared: vi.fn(),
+    patch: vi.fn(),
   };
   const models = {
     list: vi.fn().mockResolvedValue({ models: [{ id: 'm1' }] }),
     provider: vi.fn().mockReturnValue({}),
   };
   const defaultEvents: DocumentAskEvent[] = events ?? [
-    { type: 'retrieval', sources: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }] },
+    { type: 'retrieval', sources: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId, fileName: 'report.pdf' }] },
     { type: 'delta', text: 'The contract says 30 days.' },
     {
       type: 'answer',
       answer: {
         answer: 'The contract says 30 days.',
-        citations: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }],
+        citations: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId, fileName: 'report.pdf' }],
       },
     },
   ];
@@ -152,11 +157,12 @@ describe('ChatsService', () => {
   });
 
   it('leaves the original chat stream path untouched when ragDocumentId is omitted', async () => {
-    const { documents, service } = setup();
+    const { documents, repository, service } = setup();
 
     await service.stream('c1', 'u1', [userMessage('Normal chat')], 'm1');
 
     expect(documents.openAskMany).not.toHaveBeenCalled();
+    expect(repository.markDocumentChat).not.toHaveBeenCalled();
     expect(streamText).toHaveBeenCalledTimes(1);
   });
 
@@ -200,7 +206,7 @@ describe('ChatsService', () => {
     expect(chunks[retrievalIndex]).toMatchObject({
       type: 'data-retrieval',
       transient: true,
-      data: { sources: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }] },
+      data: { sources: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId, fileName: 'report.pdf' }] },
     });
     const deltas = chunks.filter((chunk) => chunk.type === 'text-delta').map((chunk) => chunk.delta);
     expect(deltas.join('')).toBe('The contract says 30 days.');
@@ -220,7 +226,7 @@ describe('ChatsService', () => {
       expect.arrayContaining([
         expect.objectContaining({
           type: 'source-url',
-          title: 'Page 3',
+          title: 'report.pdf · Page 3',
           url: `/api/v1/documents/${firstDocumentId}/crop?page=3&chunkId=${encodeURIComponent(firstChunkId)}`,
         }),
         expect.objectContaining({
@@ -232,17 +238,17 @@ describe('ChatsService', () => {
   });
 
   it('streams citations from multiple authorized backend document IDs with the requested strategy', async () => {
-    const { documents, service } = setup([], [
+    const { documents, repository, service } = setup([], [
       {
         type: 'retrieval',
-        sources: [{ documentId: secondDocumentId, page: 4, chunkId: secondChunkId }],
+        sources: [{ documentId: secondDocumentId, page: 4, chunkId: secondChunkId, fileName: 'second.pdf' }],
       },
       { type: 'delta', text: 'Grounded in both sources.' },
       {
         type: 'answer',
         answer: {
           answer: 'Grounded in both sources.',
-          citations: [{ documentId: secondDocumentId, page: 4, chunkId: secondChunkId }],
+          citations: [{ documentId: secondDocumentId, page: 4, chunkId: secondChunkId, fileName: 'second.pdf' }],
         },
       },
     ]);
@@ -268,7 +274,86 @@ describe('ChatsService', () => {
     expect(stream).toContain(
       `/api/v1/documents/${secondDocumentId}/crop?page=4&chunkId=${encodeURIComponent(secondChunkId)}`,
     );
-    expect(stream).toContain('Page 4');
+    expect(stream).toContain('second.pdf · Page 4');
+    expect(repository.markDocumentChat).toHaveBeenCalledWith('u1', 'c1');
+    expect(repository.markDocumentChat.mock.invocationCallOrder[0]).toBeLessThan(
+      repository.saveMessage.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it('persists distinct crop citations with file names and pages for two documents on the same page', async () => {
+    const firstPageChunk = '123456789abc-p1-0';
+    const secondPageChunk = '223456789abc-p1-0';
+    const citations = [
+      { documentId: firstDocumentId, page: 1, chunkId: firstPageChunk, fileName: 'first.pdf' },
+      { documentId: secondDocumentId, page: 1, chunkId: secondPageChunk, fileName: 'second.pdf' },
+    ];
+    const { repository, service } = setup([], [
+      { type: 'retrieval', sources: citations },
+      { type: 'delta', text: 'Both say it.' },
+      { type: 'answer', answer: { answer: 'Both say it.', citations } },
+    ]);
+
+    const response = await service.stream(
+      'c1',
+      'u1',
+      [userMessage('Compare page one')],
+      'm1',
+      undefined,
+      true,
+      [firstDocumentId, secondDocumentId],
+    );
+    const chunks = sseChunks(await response.text());
+
+    expect(chunks.find((chunk) => chunk.type === 'data-retrieval')).toMatchObject({
+      data: { sources: citations },
+    });
+    const saved = repository.saveMessage.mock.calls.find(
+      ([, role]) => role === 'assistant',
+    )?.[2] as Array<Record<string, unknown>>;
+    const sources = saved.filter((part) => part.type === 'source-url');
+    expect(sources).toEqual([
+      expect.objectContaining({
+        title: 'first.pdf · Page 1',
+        url: `/api/v1/documents/${firstDocumentId}/crop?page=1&chunkId=${encodeURIComponent(firstPageChunk)}`,
+      }),
+      expect.objectContaining({
+        title: 'second.pdf · Page 1',
+        url: `/api/v1/documents/${secondDocumentId}/crop?page=1&chunkId=${encodeURIComponent(secondPageChunk)}`,
+      }),
+    ]);
+    expect(new Set(sources.map((part) => part.sourceId)).size).toBe(2);
+  });
+
+  it('closes the ask session without saving when the document chat marker cannot be recorded', async () => {
+    const { repository } = setup();
+    const { session, close } = sessionFor([
+      { type: 'delta', text: 'Never persisted' },
+      {
+        type: 'answer',
+        answer: {
+          answer: 'Never persisted',
+          citations: [
+            { documentId: firstDocumentId, page: 1, chunkId: firstChunkId, fileName: 'report.pdf' },
+          ],
+        },
+      },
+    ]);
+    const documents = { openAskMany: vi.fn().mockResolvedValue(session) };
+    const controlled = new ChatsService(
+      repository as never,
+      { list: vi.fn().mockResolvedValue({ models: [{ id: 'm1' }] }), provider: vi.fn() } as never,
+      {} as never,
+      documents as never,
+      { consume: vi.fn().mockResolvedValue(undefined) } as never,
+    );
+    repository.markDocumentChat.mockResolvedValueOnce(false);
+
+    await expect(
+      controlled.stream('c1', 'u1', [userMessage('Question')], 'm1', firstDocumentId, true),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(close).toHaveBeenCalledOnce();
+    expect(repository.saveMessage).not.toHaveBeenCalled();
   });
 
   it('supports legacy terminal-only responses and emits retrieval sources before text', async () => {
@@ -277,7 +362,7 @@ describe('ChatsService', () => {
         type: 'answer',
         answer: {
           answer: 'Legacy answer.',
-          citations: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }],
+          citations: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId, fileName: 'report.pdf' }],
         },
       },
     ]);
@@ -299,7 +384,7 @@ describe('ChatsService', () => {
     expect(textIndex).toBeGreaterThan(retrievalIndex);
     expect(chunks[retrievalIndex]).toMatchObject({
       transient: true,
-      data: { sources: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }] },
+      data: { sources: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId, fileName: 'report.pdf' }] },
     });
     expect(
       chunks
@@ -326,7 +411,7 @@ describe('ChatsService', () => {
     const events: AsyncIterable<DocumentAskEvent> = (async function* () {
       yield {
         type: 'retrieval',
-        sources: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }],
+        sources: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId, fileName: 'report.pdf' }],
       };
       await deltaGate;
       yield { type: 'delta', text: 'Hello ' };
@@ -336,7 +421,7 @@ describe('ChatsService', () => {
         type: 'answer',
         answer: {
           answer: 'Hello world',
-          citations: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }],
+          citations: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId, fileName: 'report.pdf' }],
         },
       };
     })();
@@ -399,7 +484,7 @@ describe('ChatsService', () => {
     const events: AsyncIterable<DocumentAskEvent> = (async function* () {
       yield {
         type: 'retrieval',
-        sources: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }],
+        sources: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId, fileName: 'report.pdf' }],
       };
       yield { type: 'delta', text: 'Partial answer' };
       throw new Error('secret worker detail');
@@ -439,14 +524,14 @@ describe('ChatsService', () => {
     const { repository, service } = setup([], [
       {
         type: 'retrieval',
-        sources: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }],
+        sources: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId, fileName: 'report.pdf' }],
       },
       { type: 'delta', text: 'Streamed text' },
       {
         type: 'answer',
         answer: {
           answer: 'Different authoritative text',
-          citations: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId }],
+          citations: [{ documentId: firstDocumentId, page: 3, chunkId: firstChunkId, fileName: 'report.pdf' }],
         },
       },
     ]);
@@ -482,6 +567,7 @@ describe('ChatsService', () => {
     ).rejects.toThrow('Document not found');
 
     expect(streamText).not.toHaveBeenCalled();
+    expect(repository.markDocumentChat).not.toHaveBeenCalled();
     expect(repository.saveMessage).not.toHaveBeenCalled();
   });
 
@@ -506,6 +592,55 @@ describe('ChatsService', () => {
       service.stream('c1', 'u1', [userMessage('Question')], 'm1', firstDocumentId, true, undefined, 'unsupported' as never),
     ).rejects.toBeInstanceOf(BadRequestException);
     expect(documents.openAskMany).not.toHaveBeenCalled();
+  });
+
+  it('blocks sharing and public visibility for document chats with 403 private_document_chat', async () => {
+    const { repository, service } = setup();
+    repository.createShare.mockResolvedValueOnce('document_chat');
+
+    const shareError = await service.share('u1', 'c1').catch((error) => error);
+    expect(shareError).toBeInstanceOf(ForbiddenException);
+    expect((shareError as ForbiddenException).getStatus()).toBe(403);
+    expect((shareError as ForbiddenException).getResponse()).toEqual({
+      code: 'private_document_chat',
+      message: 'Document chats cannot be shared',
+    });
+    expect(repository.createShare).toHaveBeenCalledWith('u1', 'c1', expect.any(String));
+
+    repository.patch.mockResolvedValueOnce({ status: 'document_chat' });
+    const patchError = await service
+      .patchChat('u1', 'c1', { visibility: 'public' })
+      .catch((error) => error);
+    expect(patchError).toBeInstanceOf(ForbiddenException);
+    expect((patchError as ForbiddenException).getResponse()).toMatchObject({
+      code: 'private_document_chat',
+    });
+  });
+
+  it('keeps ordinary chat sharing, edits, and public reads working', async () => {
+    const { repository, service } = setup();
+    const chat = { id: 'c1', title: 'Shared', visibility: 'public' };
+
+    repository.createShare.mockResolvedValueOnce('shared');
+    const token = await service.share('u1', 'c1');
+    expect(typeof token).toBe('string');
+    expect(repository.createShare).toHaveBeenCalledWith('u1', 'c1', token);
+
+    repository.patch.mockResolvedValueOnce({ status: 'ok', chat });
+    await expect(service.patchChat('u1', 'c1', { visibility: 'public' })).resolves.toEqual({ chat });
+    repository.patch.mockResolvedValueOnce({ status: 'missing' });
+    await expect(service.patchChat('u1', 'c1', { title: 'Missing' })).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+    repository.createShare.mockResolvedValueOnce('missing');
+    await expect(service.share('u1', 'c1')).rejects.toBeInstanceOf(NotFoundException);
+
+    repository.findShared.mockResolvedValueOnce(undefined);
+    await expect(service.shared('token')).rejects.toBeInstanceOf(NotFoundException);
+    const snapshot = { chat: { id: 'c1' }, messages: [{ id: 'm1' }] };
+    repository.findShared.mockResolvedValueOnce(snapshot);
+    await expect(service.shared('token')).resolves.toEqual(snapshot);
+    expect(repository.messages).not.toHaveBeenCalled();
   });
 
   it('returns not found when a vote references no message', async () => {

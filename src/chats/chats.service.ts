@@ -1,4 +1,4 @@
-import { Injectable, Logger, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
 import { createUIMessageStream, createUIMessageStreamResponse, streamText, generateText, convertToModelMessages, type UIMessage } from 'ai';
 import { ChatRateLimitService } from './chat-rate-limit.service.js';
@@ -17,11 +17,16 @@ export class ChatsService {
   async createChat(owner:string){const catalog=await this.models.list();return {chat:await this.repository.create(owner,catalog.defaultModelId)};}
   listChats(owner:string){return this.repository.list(owner).then(chats=>({chats}));}
   async getChat(owner:string,id:string){const chat=await this.repository.findOwned(owner,id);if(!chat)throw new NotFoundException('Chat not found');return {chat,messages:await this.repository.messages(id)};}
-  async patchChat(owner:string,id:string,data:{title?:string;modelId?:string;visibility?:string}){const chat=await this.repository.patch(owner,id,data);if(!chat)throw new NotFoundException('Chat not found');return {chat};}
+  private documentChatForbidden(){return new ForbiddenException({code:'private_document_chat',message:'Document chats cannot be shared'});}
+  async patchChat(owner:string,id:string,data:{title?:string;modelId?:string;visibility?:string}){const result=await this.repository.patch(owner,id,data);if(result.status==='missing')throw new NotFoundException('Chat not found');if(result.status==='document_chat')throw this.documentChatForbidden();return {chat:result.chat};}
   async deleteChat(owner:string,id:string){if(!await this.repository.delete(owner,id))throw new NotFoundException('Chat not found');}
   async vote(owner:string,chatId:string,messageId:string,vote:'up'|'down'){if(!await this.repository.findOwned(owner,chatId))throw new NotFoundException('Chat not found');if(!await this.repository.upsertVote(owner,chatId,messageId,vote==='up'?1:-1))throw new NotFoundException('Message not found');}
-  async share(owner:string,id:string){const token=randomBytes(18).toString('base64url');if(!await this.repository.createShare(owner,id,token))throw new NotFoundException('Chat not found');return token;}
-  async shared(token:string){const chat=await this.repository.findShared(token);if(!chat)throw new NotFoundException('Chat not found');return {chat,messages:await this.repository.messages(chat.id)};}
+  async share(owner:string,id:string){const token=randomBytes(18).toString('base64url');const result=await this.repository.createShare(owner,id,token);if(result==='missing')throw new NotFoundException('Chat not found');if(result==='document_chat')throw this.documentChatForbidden();return token;}
+  async shared(token: string) {
+    const result = await this.repository.findShared(token);
+    if (!result) throw new NotFoundException('Chat not found');
+    return result;
+  }
   async stream(chatId:string,owner:string,messages:UIMessage[],modelId:string,ragDocumentId?:string,acceptProcessing?:boolean,ragDocumentIds?:string[],ragStrategy:RagAskStrategy='kg'):Promise<Response>{
     const startedAt=Date.now();
     if(!await this.repository.findOwned(owner,chatId))throw new NotFoundException('Chat not found');
@@ -60,6 +65,7 @@ export class ChatsService {
     if(ragStrategy!=='kg'&&ragStrategy!=='vector'&&ragStrategy!=='hybrid')throw new BadRequestException('Unsupported document retrieval strategy');
     const session=await this.documents.openAskMany(owner,documentIds,question,acceptProcessing,ragStrategy);
     try{
+      if(!await this.repository.markDocumentChat(owner,chatId))throw new NotFoundException('Chat not found');
       await this.repository.setModel(owner,chatId,modelId);
       if((await this.repository.messages(chatId)).length===0)await this.repository.setGeneratedTitle(owner,chatId,question.slice(0,80));
       await this.repository.saveMessage(chatId,latest.role,latest.parts);
@@ -118,7 +124,7 @@ export class ChatsService {
               type:'source-url',
               sourceId:`${citation.documentId}:${citation.page}:${citation.chunkId}`,
               url:`/api/v1/documents/${citation.documentId}/crop?page=${citation.page}&chunkId=${encodeURIComponent(citation.chunkId)}`,
-              title:`Page ${citation.page}`,
+              title:`${citation.fileName} · Page ${citation.page}`,
             });
           }
           writer.write({type:'finish',finishReason:'stop'});

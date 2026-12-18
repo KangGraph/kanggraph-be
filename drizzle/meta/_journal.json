@@ -64,6 +64,13 @@
       "when": 1797553711411,
       "tag": "0008_daily_page_budget",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797555170063,
+      "tag": "0009_document_chat_privacy",
+      "breakpoints": true
     }
   ]
 }

@@ -35,16 +35,16 @@ const defaultMaxPagesPerDay = RAG_DEFAULT_MAX_PAGES_PER_DAY;
 const defaultMaxActiveDocuments = 5;
 const defaultMaxUploadsPerDay = 10;
 const defaultRetentionHours = 24;
-const maximumQuestionDocuments = 8;
-const maximumQuestionSourceBytes = 20 * 1024 * 1024;
+const maximumQuestionDocuments = 5;
+const maximumQuestionSourceBytes = maximumQuestionDocuments * RAG_MAX_UPLOAD_BYTES_CEILING;
 const retryDelayMs = 5 * 60 * 1000;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const documentIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const sha256Pattern = /^[0-9a-f]{64}$/;
 const activeStatuses = new Set(['queued', 'indexing', 'ready', 'failed']);
-type SelectedDocument = { record: RagDocument; body: Buffer };
+type SelectedDocument = { record: RagDocument };
 type DocumentGroup = { sha256: string; documents: SelectedDocument[] };
-export type DocumentCitation = { documentId: string; page: number; chunkId: string };
+export type DocumentCitation = { documentId: string; page: number; chunkId: string; fileName: string };
 export type DocumentAnswer = { answer: string; citations: DocumentCitation[] };
 export type DocumentAskEvent =
   | { type: 'retrieval'; sources: DocumentCitation[] }
@@ -333,7 +333,7 @@ export class DocumentsService {
         .map((id) => lockedById.get(id))
         .filter((record): record is RagDocument => record !== undefined);
       lockedOrdered.forEach((record) => this.assertAskEligibleRecord(userId, record, normalizedStrategy));
-      const selected = await this.loadAndVerifyFiles(userId, lockedOrdered);
+      const selected = await this.loadAndVerifyFiles(userId, lockedOrdered, normalizedStrategy);
       const groups = groupDocuments(selected);
       const pages = new Map(
         groups.map(({ sha256, documents }) => [sha256, Number(documents[0]!.record.totalPages)]),
@@ -410,7 +410,7 @@ export class DocumentsService {
     const ordered = ids.map((id) => byId.get(id)).filter((record): record is RagDocument => record !== undefined);
     ordered.forEach((record) => this.assertAskEligibleRecord(userId, record, strategy));
 
-    const selected = await this.loadAndVerifyFiles(userId, ordered);
+    const selected = await this.loadAndVerifyFiles(userId, ordered, strategy);
     const groups = groupDocuments(selected);
     const pages = new Map(
       groups.map(({ sha256, documents }) => [sha256, Number(documents[0]!.record.totalPages)]),
@@ -425,11 +425,15 @@ export class DocumentsService {
     return mapAnswerToDocuments(answer, groups);
   }
 
-  private async loadAndVerifyFiles(userId: string, records: RagDocument[]): Promise<SelectedDocument[]> {
+  private async loadAndVerifyFiles(
+    userId: string,
+    records: RagDocument[],
+    strategy: RagAskStrategy,
+  ): Promise<SelectedDocument[]> {
     const selected: SelectedDocument[] = [];
     let totalBytes = 0;
     for (const record of records) {
-      this.assertAskEligibleRecord(userId, record);
+      this.assertAskEligibleRecord(userId, record, strategy);
       let file: Awaited<ReturnType<FilesService['getOwned']>>;
       try {
         file = await this.files.getOwned(userId, record.id);
@@ -450,7 +454,7 @@ export class DocumentsService {
       if (totalBytes > maximumQuestionSourceBytes) {
         throw new PayloadTooLargeException('Selected documents exceed the request size limit');
       }
-      selected.push({ record, body: file.body });
+      selected.push({ record: record.name ? record : { ...record, name: file.name } });
     }
     return selected;
   }
@@ -672,15 +676,20 @@ function mapCitationsToDocuments(
   citations: RagPrivateCitation[],
   groups: DocumentGroup[],
 ): DocumentCitation[] {
-  const documentForHash = new Map(groups.map(({ sha256, documents }) => [sha256, documents[0]!.record.id]));
+  const documentForHash = new Map(
+    groups.map(({ sha256, documents }) => {
+      const record = documents[0]!.record;
+      return [sha256, { id: record.id, fileName: record.name ?? '' }] as const;
+    }),
+  );
   const seen = new Set<string>();
   return citations.flatMap(({ documentId, page, chunkId }) => {
-    const id = documentForHash.get(documentId);
-    if (!id) throw new ServiceUnavailableException('Document RAG returned invalid citations');
-    const key = `${id}:${page}:${chunkId}`;
+    const document = documentForHash.get(documentId);
+    if (!document) throw new ServiceUnavailableException('Document RAG returned invalid citations');
+    const key = `${document.id}:${page}:${chunkId}`;
     if (seen.has(key)) return [];
     seen.add(key);
-    return [{ documentId: id, page, chunkId }];
+    return [{ documentId: document.id, page, chunkId, fileName: document.fileName }];
   });
 }
 
