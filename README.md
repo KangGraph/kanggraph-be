@@ -1,8 +1,8 @@
 # KangGraph API
 
-Backend for the KangGraph chat application. Requires Node.js and pnpm as pinned in `package.json`.
+Backend for the KangGraph chat application. Requires Node.js (`.nvmrc`) and pnpm (`packageManager` in `package.json`).
 
-## Local PostgreSQL
+## Local development
 
 The compose project is isolated and publishes only host port 5433. It uses the dedicated `kanggraph_vercel_chatbot_pg` volume; it does not use the unrelated PostgreSQL service on port 5432.
 
@@ -14,7 +14,18 @@ pnpm exec drizzle-kit migrate
 pnpm start:dev
 ```
 
-Set `AI_API_KEY` to your Kiyara Router API key and `AUTH_SECRET` to a random secret of at least 32 bytes in `.env`. The backend uses Kiyara Router's OpenAI-compatible API at `https://kiyararouter.web.id/v1`, with `z-ai/glm-5.3-flash` (GLM 5.3 Flash) as the default model; never expose the API key to the browser.
+Configure `.env` before starting the API (see `.env.example`):
+
+- `DATABASE_URL`: PostgreSQL connection string.
+- `PORT`: API port (default `3001`).
+- `AUTH_SECRET`: generate a random secret from at least 32 bytes and store it as a string of at least 32 characters.
+- `AI_API_KEY`: Kiyara Router API key.
+
+Schema changes use Drizzle migrations in `drizzle/`; do not enable automatic schema synchronization in production.
+
+The backend uses Kiyara Router's OpenAI-compatible API at `https://kiyararouter.web.id/v1`, with `z-ai/glm-5.3-flash` (GLM 5.3 Flash) as the default model; never expose the API key to the browser.
+
+## Health and rate limits
 
 `GET /api/v1/healthz` is an unauthenticated, safe liveness probe that returns `{ "status": "ok" }` with `Cache-Control: no-store` and does not touch providers, the database or worker state. Fly uses it as its HTTP health check. Chat streaming enforces a conservative, race-safe per-user fixed-window rate limit backed by PostgreSQL before any provider or worker work on both ordinary and document chat: the default is 10 requests per 60 seconds, configurable with `CHAT_RATE_LIMIT_MAX_REQUESTS` and `CHAT_RATE_LIMIT_WINDOW_SECONDS`. Exceeding it returns HTTP 429 with the safe message `Too many chat requests. Please try again later.` and a positive integer `Retry-After` header in seconds; it fails closed with 503 if the limiter store is unavailable. Document upload/active quotas remain separate.
 
@@ -33,8 +44,18 @@ Defaults and ceilings are 5 MiB (5,242,880 bytes, inclusive) per upload and 50 p
 - Manual provider caps remain an operator action in the provider dashboards (LlamaParse, Kiyara Router, Cloudflare); no code change, public flag or automatic cap change is made here. Acknowledge provider caps with `RAG_PROVIDER_CAPS_ACKNOWLEDGED=true` only after verifying the configured caps and retention expectations, including that provider-side source/cache retention (for example LlamaParse's documented 48-hour source/cache retention and no immediate deletion guarantee) is acceptable. Keep the worker private (Flycast/private `.internal`, no public IPs; only the worker `/healthz` is unauthenticated) and make no public changes or deployments from this change.
 - Cost and latency tracking for worker indexing/asking is owned by the RAG worker's tracker (`paths.runs_dir` JSONL under the worker profile), where missing provider usage, model IDs, reported costs and computed costs stay `null` rather than guessed. The backend does not duplicate that tracker or change the private worker contract; it emits safe structured chat-stream logs (`event: chat_stream`, mode, outcome, optional strategy, `latencyMs`, and `costUsd: null` when cost is unreported) without prompts, answers, user/chat identifiers, object keys or error details.
 
-Schema changes are managed by Drizzle migrations in `drizzle/`; do not enable automatic schema synchronization in production. API listens on `PORT` (default 3001). Normal authenticated attachments remain stored in the private Neon Object Storage bucket declared in `neon.ts`, using only the normal Files `AWS_*` settings. RAG remains off unless explicitly enabled after verifying the authenticated private worker; source PDFs reuse the normal private Files bucket and `AWS_*` settings, while worker artifact cleanup requires the dedicated `RAG_ARTIFACT_S3_*` bucket distinct from `kanggraph-files` in production. Required application settings include `DATABASE_URL`, `AUTH_SECRET` (at least 32 characters), and `AI_API_KEY`. The Kiyara Router API key is only used by the backend.
+## Neon Object Storage
+
+Authenticated attachments are stored in the private Neon Object Storage bucket declared in `neon.ts`, using only the normal Files `AWS_*` settings. RAG remains off unless explicitly enabled after verifying the authenticated private worker; source PDFs reuse the normal private Files bucket and `AWS_*` settings, while worker artifact cleanup requires the dedicated `RAG_ARTIFACT_S3_*` bucket distinct from `kanggraph-files` in production.
 
 ## Fly.io deployment
 
-Every push to `main` first applies Drizzle migrations to Neon, then deploys `kanggraph-be` in Singapore (`sin`) using `.github/workflows/deploy.yml`. The production Neon project is in `aws-ap-southeast-1` (Singapore). Add GitHub Actions secrets `FLY_API_TOKEN` and `NEON_MIGRATION_URL` before enabling deployment; `NEON_MIGRATION_URL` is Neon's direct (unpooled) connection string for migrations. Provision the Fly app in `sin` before deployment. Set Fly runtime secrets for `DATABASE_URL` (Neon's pooled connection string), `AUTH_SECRET`, `AI_API_KEY`, and normal attachment `AWS_*` settings from the linked Neon branch. RAG remains off unless explicitly enabled with the private worker URL/token and the production gates above (provider-cap acknowledgement, dedicated artifact cleanup/storage and 24-hour expiry); it reuses the normal `AWS_*` Files storage for sources only. The Fly HTTP health check probes `/api/v1/healthz`. Production CORS allows `https://kanggraph-fe.fly.dev`; local development defaults to `http://localhost:3000`. No public exposure, provider-cap change or deployment is performed by this change.
+Every push to `main` first applies Drizzle migrations to Neon, then deploys `kanggraph-be` in Singapore (`sin`) using `.github/workflows/deploy.yml`. The production Neon project is in `aws-ap-southeast-1` (Singapore).
+
+Deployment requires:
+
+- GitHub Actions secrets `FLY_API_TOKEN` and `NEON_MIGRATION_URL` before enabling deployment; `NEON_MIGRATION_URL` is Neon's direct (unpooled) connection string for migrations.
+- A Fly app provisioned in `sin`.
+- Fly runtime secrets for `DATABASE_URL` (Neon's pooled connection string), `AUTH_SECRET`, `AI_API_KEY`, and normal attachment `AWS_*` settings from the linked Neon branch.
+
+RAG remains off unless explicitly enabled with the private worker URL/token and the production gates above (provider-cap acknowledgement, dedicated artifact cleanup/storage and 24-hour expiry); it reuses the normal `AWS_*` Files storage for sources only. The Fly HTTP health check probes `/api/v1/healthz`. Production CORS allows `https://kanggraph-fe.fly.dev`; local development defaults to `http://localhost:3000`. No public exposure, provider-cap change or deployment is performed by this change.
